@@ -115,6 +115,18 @@ fn clear_status(
 }
 
 #[tauri::command]
+fn clear_finished_statuses(
+    app: AppHandle,
+    state: State<'_, Desktop>,
+) -> Reply<Vec<AgentStatusView>> {
+    let hud_cfg = state.config.lock().map_err(message)?.status_hud.clone();
+    status::clear_finished_statuses(&state.store.dir, &hud_cfg)?;
+    let statuses = status::read_statuses(&state.store.dir, &hud_cfg, status::now_unix_secs());
+    let _ = emit(&app, NOTE, "statuses-changed", statuses.clone());
+    Ok(statuses)
+}
+
+#[tauri::command]
 async fn save_note(app: AppHandle, text: String) -> Reply<Option<String>> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Desktop>();
@@ -617,6 +629,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             if state.exiting.load(Ordering::Acquire) {
                 break;
             }
+            if !state.ready.load(Ordering::Acquire) {
+                continue;
+            }
             let fp = status::dir_fingerprint(&state.store.dir);
             ticks = ticks.wrapping_add(1);
             let changed = fp != last_fp;
@@ -637,9 +652,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             let current = status::read_statuses(&state.store.dir, &hud_cfg, status::now_unix_secs());
             if last_payload.as_ref() != Some(&current) {
                 last_payload = Some(current.clone());
-                if state.ready.load(Ordering::Acquire) {
-                    let _ = emit(&status_handle, NOTE, "statuses-changed", current);
-                }
+                let _ = emit(&status_handle, NOTE, "statuses-changed", current);
             }
         }
     });
@@ -703,6 +716,7 @@ pub fn run() {
             load_state,
             load_statuses,
             clear_status,
+            clear_finished_statuses,
             save_note,
             save_config,
             set_shortcut,

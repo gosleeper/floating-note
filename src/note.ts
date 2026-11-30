@@ -151,6 +151,9 @@ export async function startNote(root: HTMLElement) {
       dismiss.title = "清除该状态";
       dismiss.setAttribute("aria-label", `清除 ${item.agent} 状态`);
       dismiss.textContent = "×";
+      dismiss.onmousedown = event => {
+        if (editing) event.preventDefault();
+      };
       dismiss.onclick = event => {
         event.stopPropagation();
         void invoke<AgentStatus[]>("clear_status", { id: item.id })
@@ -169,15 +172,14 @@ export async function startNote(root: HTMLElement) {
       clearAll.type = "button";
       clearAll.className = "hud-clear-all";
       clearAll.textContent = `清除已完成 (${finished.length})`;
+      clearAll.onmousedown = event => {
+        if (editing) event.preventDefault();
+      };
       clearAll.onclick = event => {
         event.stopPropagation();
-        void (async () => {
-          let latest = statuses;
-          for (const item of finished) {
-            latest = await invoke<AgentStatus[]>("clear_status", { id: item.id });
-          }
-          renderHud(latest);
-        })().catch(report);
+        void invoke<AgentStatus[]>("clear_finished_statuses")
+          .then(renderHud)
+          .catch(report);
       };
       foot.append(clearAll);
       frag.append(foot);
@@ -191,7 +193,9 @@ export async function startNote(root: HTMLElement) {
     surface.style.width = `${viewport.width}px`;
     measure.classList.toggle("measure-edit", editing);
     measure.textContent = withFinalLine(editing ? editor.value : saved);
-    const hudHeight = hud.hidden ? 0 : Math.ceil(hud.getBoundingClientRect().height) + 6;
+    const maxHudPx = Math.max(88, Math.floor((screen.availHeight || 800) * 0.28));
+    hud.style.maxHeight = `${maxHudPx}px`;
+    const hudHeight = hud.hidden ? 0 : Math.min(hud.scrollHeight, maxHudPx) + 6;
     const statusHeight = notices.hidden ? 0 : notices.scrollHeight + 4;
     const height = Math.ceil(measure.getBoundingClientRect().height) + 20 + hudHeight + statusHeight;
     surface.style.height = `${Math.min(height, viewport.height)}px`;
@@ -238,6 +242,11 @@ export async function startNote(root: HTMLElement) {
     hud.style.setProperty("--hud-stroke", config.outline ? `${Math.max(1.6, hudPt * 0.12).toFixed(2)}px ${strokeColor}` : "0px transparent");
     hud.style.setProperty("--hud-divider", isLightText ? "rgba(255, 255, 255, 0.18)" : "rgba(0, 0, 0, 0.18)");
     hud.style.setProperty("--hud-dot-ring", isLightText ? "rgba(0, 0, 0, 0.7)" : "rgba(255, 255, 255, 0.7)");
+    hud.style.setProperty("--hud-running-color", isLightText ? "rgba(226, 232, 240, 0.86)" : "#334155");
+    hud.style.setProperty("--hud-waiting-color", isLightText ? "#fbbf24" : "#b45309");
+    hud.style.setProperty("--hud-done-color", isLightText ? "#4ade80" : "#15803d");
+    hud.style.setProperty("--hud-error-color", isLightText ? "#f87171" : "#dc2626");
+    hud.style.setProperty("--hud-muted-color", isLightText ? "rgba(226, 232, 240, 0.8)" : "#475569");
     hud.classList.toggle("no-outline", !config.outline);
   }
   function keepCaretVisible(index: number) {

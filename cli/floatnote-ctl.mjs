@@ -106,7 +106,16 @@ function atomicWriteJson(dir, filename, payload) {
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
-    fs.renameSync(tmp, target);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        fs.renameSync(tmp, target);
+        break;
+      } catch (renameErr) {
+        const retryable = renameErr && ["EPERM", "EACCES", "EBUSY"].includes(renameErr.code);
+        if (!retryable || attempt >= 4) throw renameErr;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15 * (attempt + 1));
+      }
+    }
   } catch (err) {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch {}
@@ -172,12 +181,14 @@ function cmdList(flags) {
       if (!entry.isFile() || entry.name.startsWith(".") || !entry.name.endsWith(".json")) {
         continue;
       }
+      const stem = entry.name.slice(0, -5);
       const fullPath = path.join(statusDir, entry.name);
       try {
         const raw = fs.readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "");
         const parsed = JSON.parse(raw);
         if (
           !parsed ||
+          parsed.id !== stem ||
           !ID_RE.test(String(parsed.id || "")) ||
           !String(parsed.agent || "").trim() ||
           !VALID_STATES.has(parsed.state) ||

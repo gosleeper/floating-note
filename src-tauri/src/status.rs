@@ -167,8 +167,11 @@ pub fn read_statuses(
         };
         let id = parsed.id.trim();
         let agent = parsed.agent.trim();
-        if !is_valid_id(id) || agent.is_empty() {
-            eprintln!("[status.d] skip malformed entry {}", path.display());
+        if !is_valid_id(id) || id != stem || agent.is_empty() {
+            eprintln!(
+                "[status.d] skip malformed or mismatched-id entry {}",
+                path.display()
+            );
             continue;
         }
         let ttl_sec = parsed.ttl_sec.unwrap_or(hud_cfg.default_ttl_sec).max(1);
@@ -211,6 +214,16 @@ pub fn clear_status(data_dir: &Path, id: &str) -> Result<(), String> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(format!("清除状态失败（{}）：{err}", path.display())),
     }
+}
+
+pub fn clear_finished_statuses(data_dir: &Path, hud_cfg: &StatusHudConfig) -> Result<(), String> {
+    let items = read_statuses(data_dir, hud_cfg, now_unix_secs());
+    for item in items {
+        if matches!(item.state, AgentState::Done | AgentState::Error) {
+            clear_status(data_dir, &item.id)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -297,5 +310,45 @@ mod tests {
         assert!(clear_status(dir.path(), "../notes").is_err());
         clear_status(dir.path(), "claude-order").unwrap();
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn skips_mismatched_filename_id_and_batch_clears_finished() {
+        let dir = tempdir().unwrap();
+        let sdir = status_dir(dir.path());
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(
+            sdir.join("wrong-name.json"),
+            r#"{"id":"other-id","agent":"claude","state":"done","summary":"mismatch","updated_at":1000}"#,
+        )
+        .unwrap();
+        fs::write(
+            sdir.join("done-a.json"),
+            r#"{"id":"done-a","agent":"claude","state":"done","summary":"ok","updated_at":1000}"#,
+        )
+        .unwrap();
+        fs::write(
+            sdir.join("err-b.json"),
+            r#"{"id":"err-b","agent":"pi","state":"error","summary":"boom","updated_at":1000}"#,
+        )
+        .unwrap();
+        fs::write(
+            sdir.join("wait-c.json"),
+            r#"{"id":"wait-c","agent":"codex","state":"waiting","summary":"hold","updated_at":1000}"#,
+        )
+        .unwrap();
+
+        let cfg = StatusHudConfig {
+            hide_expired: false,
+            ..StatusHudConfig::default()
+        };
+        let before = read_statuses(dir.path(), &cfg, 1050);
+        let ids: Vec<&str> = before.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["wait-c", "err-b", "done-a"]);
+
+        clear_finished_statuses(dir.path(), &cfg).unwrap();
+        let after = read_statuses(dir.path(), &cfg, 1050);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, "wait-c");
     }
 }

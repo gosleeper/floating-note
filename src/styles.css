@@ -25,7 +25,6 @@ body.floating { overflow: hidden; background: transparent; }
   margin-bottom: 6px;
   padding-bottom: 5px;
   border-bottom: 1px solid var(--hud-divider, rgba(255, 255, 255, 0.18));
-  max-height: 42%;
   overflow-y: auto;
   scrollbar-width: none;
   line-height: 1.35;
@@ -82,10 +81,10 @@ body.floating { overflow: hidden; background: transparent; }
   opacity: 0.82;
   font-size: 0.9em;
 }
-.hud-running { color: rgba(226, 232, 240, 0.82); }
-.hud-waiting { color: #fbbf24; }
-.hud-done { color: #4ade80; }
-.hud-error { color: #f87171; }
+.hud-running { color: var(--hud-running-color, rgba(226, 232, 240, 0.86)); }
+.hud-waiting { color: var(--hud-waiting-color, #fbbf24); }
+.hud-done { color: var(--hud-done-color, #4ade80); }
+.hud-error { color: var(--hud-error-color, #f87171); }
 .hud-clear {
   flex: none;
   appearance: none;
@@ -111,7 +110,7 @@ body.floating { overflow: hidden; background: transparent; }
   appearance: none;
   border: 0;
   background: transparent;
-  color: rgba(226, 232, 240, 0.78);
+  color: var(--hud-muted-color, rgba(226, 232, 240, 0.8));
   paint-order: stroke fill;
   -webkit-text-stroke: var(--hud-stroke, 2px #000);
   font-size: 0.85em;
