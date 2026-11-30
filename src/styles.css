@@ -24,11 +24,14 @@ body.floating { overflow: hidden; background: transparent; }
   gap: 3px;
   margin-bottom: 6px;
   padding-bottom: 5px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.16);
-  font-size: 12px;
+  border-bottom: 1px solid var(--hud-divider, rgba(255, 255, 255, 0.18));
+  max-height: 42%;
+  overflow-y: auto;
+  scrollbar-width: none;
   line-height: 1.35;
-  cursor: default;
+  cursor: move;
 }
+#hud::-webkit-scrollbar { display: none; }
 .hud-row {
   display: flex;
   align-items: center;
@@ -36,18 +39,31 @@ body.floating { overflow: hidden; background: transparent; }
   min-width: 0;
   padding: 1px 2px;
   paint-order: stroke fill;
-  -webkit-text-stroke: 2px rgba(0, 0, 0, 0.88);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+  -webkit-text-stroke: var(--hud-stroke, 2px #000);
+}
+#hud.no-outline .hud-row,
+#hud.no-outline .hud-clear-all {
+  -webkit-text-stroke: 0;
 }
 .hud-row.is-expired { opacity: 0.45; }
+.hud-row.is-pulsing {
+  animation: hudPulse 2s ease-out 1;
+}
+@keyframes hudPulse {
+  0% { filter: drop-shadow(0 0 0 currentColor); }
+  22% { filter: drop-shadow(0 0 7px currentColor); }
+  55% { filter: drop-shadow(0 0 3px currentColor); }
+  100% { filter: drop-shadow(0 0 0 transparent); }
+}
 .hud-dot {
-  width: 6px;
-  height: 6px;
+  width: 0.46em;
+  height: 0.46em;
   border-radius: 50%;
   flex: none;
   background: currentColor;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.75);
+  box-shadow: 0 0 0 1px var(--hud-dot-ring, rgba(0, 0, 0, 0.7));
 }
+#hud.no-outline .hud-dot { box-shadow: none; }
 .hud-agent {
   flex: none;
   font-weight: 700;
@@ -64,9 +80,9 @@ body.floating { overflow: hidden; background: transparent; }
   flex: none;
   font-variant-numeric: tabular-nums;
   opacity: 0.82;
-  font-size: 11px;
+  font-size: 0.9em;
 }
-.hud-running { color: rgba(226, 232, 240, 0.8); }
+.hud-running { color: rgba(226, 232, 240, 0.82); }
 .hud-waiting { color: #fbbf24; }
 .hud-done { color: #4ade80; }
 .hud-error { color: #f87171; }
@@ -78,7 +94,7 @@ body.floating { overflow: hidden; background: transparent; }
   color: inherit;
   cursor: pointer;
   padding: 0 3px;
-  font-size: 13px;
+  font-size: 1.05em;
   line-height: 1;
   opacity: 0;
   transition: opacity 0.14s ease;
@@ -86,6 +102,27 @@ body.floating { overflow: hidden; background: transparent; }
 .hud-clear.is-primary { opacity: 0.72; }
 .hud-row:hover .hud-clear,
 .hud-clear:focus-visible { opacity: 1; }
+.hud-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 1px;
+}
+.hud-clear-all {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: rgba(226, 232, 240, 0.78);
+  paint-order: stroke fill;
+  -webkit-text-stroke: var(--hud-stroke, 2px #000);
+  font-size: 0.85em;
+  line-height: 1.25;
+  padding: 1px 2px;
+  cursor: pointer;
+  opacity: 0.75;
+  transition: opacity 0.14s ease;
+}
+.hud-clear-all:hover,
+.hud-clear-all:focus-visible { opacity: 1; }
 #note, #editor, #measure {
   display: block;
   width: 100%;

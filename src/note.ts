@@ -25,6 +25,8 @@ export async function startNote(root: HTMLElement) {
   let saveFailed = false;
   let statuses: AgentStatus[] = state.statuses ?? [];
   let runningTimer: number | undefined;
+  let hudInitialized = false;
+  const prevStates = new Map<string, AgentStatus["state"]>();
   root.innerHTML = `
     <div id="surface">
       <div id="hud" aria-label="Agent 状态栏" hidden></div>
@@ -89,6 +91,22 @@ export async function startNote(root: HTMLElement) {
     }
   }
   function renderHud(next: AgentStatus[]) {
+    const pulsingIds = new Set<string>();
+    if (hudInitialized && state.statusHud.pulseOnChange) {
+      for (const item of next) {
+        const prev = prevStates.get(item.id);
+        if (
+          prev !== item.state &&
+          (item.state === "waiting" || item.state === "done" || item.state === "error")
+        ) {
+          pulsingIds.add(item.id);
+        }
+      }
+    }
+    prevStates.clear();
+    for (const item of next) prevStates.set(item.id, item.state);
+    hudInitialized = true;
+
     statuses = next;
     hud.innerHTML = "";
     if (!state.statusHud.enabled || statuses.length === 0) {
@@ -101,7 +119,8 @@ export async function startNote(root: HTMLElement) {
     const frag = document.createDocumentFragment();
     for (const item of statuses) {
       const row = document.createElement("div");
-      row.className = `hud-row hud-${item.state}${item.expired ? " is-expired" : ""}`;
+      const pulseClass = pulsingIds.has(item.id) ? " is-pulsing" : "";
+      row.className = `hud-row hud-${item.state}${item.expired ? " is-expired" : ""}${pulseClass}`;
       row.title = `[${item.agent}] ${item.summary}`;
 
       const dot = document.createElement("span");
@@ -141,6 +160,29 @@ export async function startNote(root: HTMLElement) {
       row.append(dismiss);
       frag.append(row);
     }
+
+    const finished = statuses.filter(item => item.state === "done" || item.state === "error");
+    if (finished.length >= 2) {
+      const foot = document.createElement("div");
+      foot.className = "hud-foot";
+      const clearAll = document.createElement("button");
+      clearAll.type = "button";
+      clearAll.className = "hud-clear-all";
+      clearAll.textContent = `清除已完成 (${finished.length})`;
+      clearAll.onclick = event => {
+        event.stopPropagation();
+        void (async () => {
+          let latest = statuses;
+          for (const item of finished) {
+            latest = await invoke<AgentStatus[]>("clear_status", { id: item.id });
+          }
+          renderHud(latest);
+        })().catch(report);
+      };
+      foot.append(clearAll);
+      frag.append(foot);
+    }
+
     hud.append(frag);
     syncRunningClock();
     scheduleFit();
@@ -187,6 +229,16 @@ export async function startNote(root: HTMLElement) {
   function applyAppearance() {
     paintText(display, config);
     surface.style.fontSize = `${config.font_size}pt`;
+    const [r, g, b] = config.color.slice(1).match(/../g)!.map(s => parseInt(s, 16));
+    const isLightText = 0.299 * r + 0.587 * g + 0.114 * b > 140;
+    const strokeColor = isLightText ? "#000" : "#fff";
+    const hudPt = Math.max(10, Math.round(config.font_size * 0.72));
+    hud.style.fontSize = `${hudPt}pt`;
+    hud.style.opacity = String(config.opacity);
+    hud.style.setProperty("--hud-stroke", config.outline ? `${Math.max(1.6, hudPt * 0.12).toFixed(2)}px ${strokeColor}` : "0px transparent");
+    hud.style.setProperty("--hud-divider", isLightText ? "rgba(255, 255, 255, 0.18)" : "rgba(0, 0, 0, 0.18)");
+    hud.style.setProperty("--hud-dot-ring", isLightText ? "rgba(0, 0, 0, 0.7)" : "rgba(255, 255, 255, 0.7)");
+    hud.classList.toggle("no-outline", !config.outline);
   }
   function keepCaretVisible(index: number) {
     const range = document.createRange();
@@ -282,7 +334,9 @@ export async function startNote(root: HTMLElement) {
 
   let press: { x: number; y: number } | undefined;
   surface.addEventListener("pointerdown", event => {
-    if (event.target instanceof Node && (notices.contains(event.target) || hud.contains(event.target))) {
+    const target = event.target;
+    const isHudButton = target instanceof Element && hud.contains(target) && Boolean(target.closest("button"));
+    if (target instanceof Node && (notices.contains(target) || isHudButton)) {
       if (editing) event.preventDefault();
       return;
     }
