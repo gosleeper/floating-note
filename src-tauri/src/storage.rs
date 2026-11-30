@@ -28,6 +28,38 @@ pub struct ScreenPosition {
     pub y: i32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_ttl_sec() -> u64 {
+    3600
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusHudConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_ttl_sec")]
+    pub default_ttl_sec: u64,
+    #[serde(default = "default_true")]
+    pub hide_expired: bool,
+    #[serde(default = "default_true")]
+    pub pulse_on_change: bool,
+}
+
+impl Default for StatusHudConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_ttl_sec: 3600,
+            hide_expired: true,
+            pulse_on_change: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub x: Option<i32>,
@@ -40,6 +72,8 @@ pub struct Config {
     pub opacity: f64,
     pub outline: bool,
     pub shortcut: String,
+    #[serde(default, rename = "statusHud")]
+    pub status_hud: StatusHudConfig,
 }
 
 impl Default for Config {
@@ -54,6 +88,7 @@ impl Default for Config {
             opacity: 1.0,
             outline: true,
             shortcut: DEFAULT_SHORTCUT.into(),
+            status_hud: StatusHudConfig::default(),
         }
     }
 }
@@ -88,6 +123,14 @@ impl Config {
         }
         if let Some(outline) = raw["outline"].as_bool() {
             cfg.outline = outline;
+        }
+        if let Some(hud) = raw.get("statusHud") {
+            if let Ok(parsed) = serde_json::from_value::<StatusHudConfig>(hud.clone()) {
+                cfg.status_hud = StatusHudConfig {
+                    default_ttl_sec: parsed.default_ttl_sec.max(1),
+                    ..parsed
+                };
+            }
         }
         let mut warning = None;
         if let Some(shortcut) = raw["shortcut"].as_str().filter(|s| !s.trim().is_empty()) {

@@ -2,6 +2,7 @@
 
 mod desktop;
 mod geometry;
+mod status;
 mod storage;
 
 fn main() {

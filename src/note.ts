@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { Menu, MenuItem } from "@tauri-apps/api/menu";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { element, isMac, loadState, paintText, shortcutLabel, type Appearance } from "./shared";
+import { element, isMac, loadState, paintText, shortcutLabel, type AgentStatus, type Appearance } from "./shared";
 
 interface NoteSize {
   width: number;
@@ -23,8 +23,11 @@ export async function startNote(root: HTMLElement) {
   let opening: Promise<void> | undefined;
   let saving: Promise<void> | undefined;
   let saveFailed = false;
+  let statuses: AgentStatus[] = state.statuses ?? [];
+  let runningTimer: number | undefined;
   root.innerHTML = `
     <div id="surface">
+      <div id="hud" aria-label="Agent 状态栏" hidden></div>
       <div id="note" class="note-text" tabindex="0" aria-label="便签正文"></div>
       <textarea id="editor" aria-label="编辑便签" spellcheck="false" hidden></textarea>
       <div id="measure" aria-hidden="true"></div>
@@ -36,6 +39,7 @@ export async function startNote(root: HTMLElement) {
       </div>
     </div>`;
   const surface = element("surface");
+  const hud = element("hud");
   const display = element("note");
   const editor = element<HTMLTextAreaElement>("editor");
   const measure = element("measure");
@@ -63,12 +67,91 @@ export async function startNote(root: HTMLElement) {
   let resizing: Promise<void> | undefined;
   let fitPending = false;
   let refreshMonitor = false;
+  function formatElapsed(updatedAt: number) {
+    const secs = Math.max(0, Math.floor(Date.now() / 1000) - updatedAt);
+    if (secs < 60) return `${secs}s`;
+    const mins = Math.floor(secs / 60);
+    if (mins < 60) return `${mins}m`;
+    return `${Math.floor(mins / 60)}h`;
+  }
+  function syncRunningClock() {
+    const hasRunning = !hud.hidden && statuses.some(item => item.state === "running");
+    if (hasRunning && runningTimer === undefined) {
+      runningTimer = window.setInterval(() => {
+        for (const el of hud.querySelectorAll<HTMLElement>("[data-running-since]")) {
+          const ts = Number(el.dataset.runningSince);
+          if (Number.isFinite(ts)) el.textContent = formatElapsed(ts);
+        }
+      }, 1000);
+    } else if (!hasRunning && runningTimer !== undefined) {
+      clearInterval(runningTimer);
+      runningTimer = undefined;
+    }
+  }
+  function renderHud(next: AgentStatus[]) {
+    statuses = next;
+    hud.innerHTML = "";
+    if (!state.statusHud.enabled || statuses.length === 0) {
+      hud.hidden = true;
+      syncRunningClock();
+      scheduleFit();
+      return;
+    }
+    hud.hidden = false;
+    const frag = document.createDocumentFragment();
+    for (const item of statuses) {
+      const row = document.createElement("div");
+      row.className = `hud-row hud-${item.state}${item.expired ? " is-expired" : ""}`;
+      row.title = `[${item.agent}] ${item.summary}`;
+
+      const dot = document.createElement("span");
+      dot.className = "hud-dot";
+      dot.setAttribute("aria-hidden", "true");
+
+      const agent = document.createElement("span");
+      agent.className = "hud-agent";
+      agent.textContent = item.agent;
+
+      const summary = document.createElement("span");
+      summary.className = "hud-summary";
+      summary.textContent = item.summary;
+
+      row.append(dot, agent, summary);
+
+      if (item.state === "running") {
+        const elapsed = document.createElement("span");
+        elapsed.className = "hud-elapsed";
+        elapsed.dataset.runningSince = String(item.updatedAt);
+        elapsed.textContent = formatElapsed(item.updatedAt);
+        row.append(elapsed);
+      }
+
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = `hud-clear${item.state === "done" || item.state === "error" ? " is-primary" : ""}`;
+      dismiss.title = "清除该状态";
+      dismiss.setAttribute("aria-label", `清除 ${item.agent} 状态`);
+      dismiss.textContent = "×";
+      dismiss.onclick = event => {
+        event.stopPropagation();
+        void invoke<AgentStatus[]>("clear_status", { id: item.id })
+          .then(renderHud)
+          .catch(report);
+      };
+      row.append(dismiss);
+      frag.append(row);
+    }
+    hud.append(frag);
+    syncRunningClock();
+    scheduleFit();
+  }
   function layout() {
     surface.style.width = `${viewport.width}px`;
     measure.classList.toggle("measure-edit", editing);
     measure.textContent = withFinalLine(editing ? editor.value : saved);
+    const hudHeight = hud.hidden ? 0 : Math.ceil(hud.getBoundingClientRect().height) + 6;
     const statusHeight = notices.hidden ? 0 : notices.scrollHeight + 4;
-    const height = Math.ceil(measure.getBoundingClientRect().height) + 20 + statusHeight;
+    const height = Math.ceil(measure.getBoundingClientRect().height) + 20 + hudHeight + statusHeight;
     surface.style.height = `${Math.min(height, viewport.height)}px`;
     return height;
   }
@@ -199,7 +282,7 @@ export async function startNote(root: HTMLElement) {
 
   let press: { x: number; y: number } | undefined;
   surface.addEventListener("pointerdown", event => {
-    if (event.target instanceof Node && notices.contains(event.target)) {
+    if (event.target instanceof Node && (notices.contains(event.target) || hud.contains(event.target))) {
       if (editing) event.preventDefault();
       return;
     }
@@ -217,7 +300,7 @@ export async function startNote(root: HTMLElement) {
   surface.addEventListener("pointerup", () => { press = undefined; });
   surface.addEventListener("pointercancel", () => { press = undefined; });
   surface.addEventListener("dblclick", event => {
-    if (event.button !== 0 || editing || (event.target instanceof Node && notices.contains(event.target))) return;
+    if (event.button !== 0 || editing || (event.target instanceof Node && (notices.contains(event.target) || hud.contains(event.target)))) return;
     const rect = display.getBoundingClientRect();
     const x = Math.max(rect.left + 1, Math.min(event.clientX, rect.right - 1));
     const y = Math.max(rect.top + 1, Math.min(event.clientY, rect.bottom - 1));
@@ -256,6 +339,9 @@ export async function startNote(root: HTMLElement) {
     event.preventDefault();
     void menu.popup().catch(report);
   });
+  await win.listen<AgentStatus[]>("statuses-changed", ({ payload }) => {
+    renderHud(payload);
+  });
   await win.listen<Partial<Appearance>>("config-changed", ({ payload }) => {
     config = { ...config, ...payload };
     applyAppearance();
@@ -277,6 +363,7 @@ export async function startNote(root: HTMLElement) {
   await win.onScaleChanged(monitorChanged);
   display.textContent = withFinalLine(saved);
   applyAppearance();
+  renderHud(statuses);
   if (state.warning) message("migration", state.warning);
   if (state.historyWarning) message("history", `变更记录暂不可用。${state.historyWarning}`);
   if (!state.shortcutOk) message("shortcut", `${shortcutLabel(state.shortcut)} 注册失败，请在快捷键设置中更换组合键。`);

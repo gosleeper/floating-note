@@ -8,6 +8,25 @@ export interface Appearance {
   outline: boolean;
 }
 
+export type AgentState = "running" | "waiting" | "done" | "error";
+
+export interface AgentStatus {
+  id: string;
+  agent: string;
+  state: AgentState;
+  summary: string;
+  updatedAt: number;
+  ttlSec: number;
+  expired: boolean;
+}
+
+export interface StatusHudConfig {
+  enabled: boolean;
+  defaultTtlSec: number;
+  hideExpired: boolean;
+  pulseOnChange: boolean;
+}
+
 export interface NoteState {
   text: string;
   config: Appearance;
@@ -17,6 +36,8 @@ export interface NoteState {
   dataDir: string;
   warning: string | null;
   historyWarning: string | null;
+  statuses: AgentStatus[];
+  statusHud: StatusHudConfig;
 }
 
 export const loadState = () => invoke<NoteState>("load_state");

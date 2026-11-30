@@ -1,6 +1,7 @@
 use crate::{
     geometry,
-    storage::{Config, ImportPreview, ScreenPosition, Store, DEFAULT_SHORTCUT},
+    status::{self, AgentStatusView},
+    storage::{Config, ImportPreview, ScreenPosition, StatusHudConfig, Store, DEFAULT_SHORTCUT},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -67,11 +68,15 @@ struct Snapshot {
     data_dir: String,
     warning: Option<String>,
     history_warning: Option<String>,
+    statuses: Vec<AgentStatusView>,
+    status_hud: StatusHudConfig,
 }
 
 #[tauri::command]
 fn load_state(state: State<'_, Desktop>) -> Reply<Snapshot> {
     let config = state.config.lock().map_err(message)?.clone();
+    let status_hud = config.status_hud.clone();
+    let statuses = status::read_statuses(&state.store.dir, &status_hud, status::now_unix_secs());
     Ok(Snapshot {
         text: state.store.load_notes()?,
         shortcut: config.shortcut.clone(),
@@ -81,7 +86,32 @@ fn load_state(state: State<'_, Desktop>) -> Reply<Snapshot> {
         data_dir: state.store.dir.display().to_string(),
         warning: state.store.startup_warning.clone(),
         history_warning: state.history_warning.lock().map_err(message)?.clone(),
+        statuses,
+        status_hud,
     })
+}
+
+#[tauri::command]
+fn load_statuses(state: State<'_, Desktop>) -> Reply<Vec<AgentStatusView>> {
+    let hud_cfg = state.config.lock().map_err(message)?.status_hud.clone();
+    Ok(status::read_statuses(
+        &state.store.dir,
+        &hud_cfg,
+        status::now_unix_secs(),
+    ))
+}
+
+#[tauri::command]
+fn clear_status(
+    app: AppHandle,
+    state: State<'_, Desktop>,
+    id: String,
+) -> Reply<Vec<AgentStatusView>> {
+    status::clear_status(&state.store.dir, &id)?;
+    let hud_cfg = state.config.lock().map_err(message)?.status_hud.clone();
+    let statuses = status::read_statuses(&state.store.dir, &hud_cfg, status::now_unix_secs());
+    let _ = emit(&app, NOTE, "statuses-changed", statuses.clone());
+    Ok(statuses)
 }
 
 #[tauri::command]
@@ -574,6 +604,46 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    let status_handle = app.handle().clone();
+    std::thread::spawn(move || {
+        let mut last_fp = Vec::new();
+        let mut last_payload: Option<Vec<AgentStatusView>> = None;
+        let mut ticks: u32 = 0;
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let Some(state) = status_handle.try_state::<Desktop>() else {
+                break;
+            };
+            if state.exiting.load(Ordering::Acquire) {
+                break;
+            }
+            let fp = status::dir_fingerprint(&state.store.dir);
+            ticks = ticks.wrapping_add(1);
+            let changed = fp != last_fp;
+            let periodic_ttl_refresh =
+                ticks % 60 == 0 && last_payload.as_ref().is_some_and(|list| !list.is_empty());
+            if !changed && !periodic_ttl_refresh {
+                continue;
+            }
+            if changed {
+                // 100ms debounce to coalesce rapid bursts of status.d writes
+                std::thread::sleep(Duration::from_millis(100));
+                last_fp = status::dir_fingerprint(&state.store.dir);
+            }
+            let hud_cfg = match state.config.lock() {
+                Ok(cfg) => cfg.status_hud.clone(),
+                Err(_) => continue,
+            };
+            let current = status::read_statuses(&state.store.dir, &hud_cfg, status::now_unix_secs());
+            if last_payload.as_ref() != Some(&current) {
+                last_payload = Some(current.clone());
+                if state.ready.load(Ordering::Acquire) {
+                    let _ = emit(&status_handle, NOTE, "statuses-changed", current);
+                }
+            }
+        }
+    });
+
     install_tray(app.handle())?;
     Ok(())
 }
@@ -631,6 +701,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             load_state,
+            load_statuses,
+            clear_status,
             save_note,
             save_config,
             set_shortcut,

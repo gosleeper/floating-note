@@ -17,6 +17,75 @@ body.floating { overflow: hidden; background: transparent; }
   user-select: none;
 }
 .note-text { paint-order: stroke fill; }
+#hud {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  gap: 3px;
+  margin-bottom: 6px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+  font-size: 12px;
+  line-height: 1.35;
+  cursor: default;
+}
+.hud-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 1px 2px;
+  paint-order: stroke fill;
+  -webkit-text-stroke: 2px rgba(0, 0, 0, 0.88);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+.hud-row.is-expired { opacity: 0.45; }
+.hud-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: currentColor;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.75);
+}
+.hud-agent {
+  flex: none;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.hud-summary {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hud-elapsed {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.82;
+  font-size: 11px;
+}
+.hud-running { color: rgba(226, 232, 240, 0.8); }
+.hud-waiting { color: #fbbf24; }
+.hud-done { color: #4ade80; }
+.hud-error { color: #f87171; }
+.hud-clear {
+  flex: none;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 13px;
+  line-height: 1;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+.hud-clear.is-primary { opacity: 0.72; }
+.hud-row:hover .hud-clear,
+.hud-clear:focus-visible { opacity: 1; }
 #note, #editor, #measure {
   display: block;
   width: 100%;

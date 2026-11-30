@@ -1,0 +1,34 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/floating-note/cli/floatnote-ctl.mjs set --id claude-$(basename \"$PWD\") --agent claude --state running --msg \"正在处理当前请求\""
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/floating-note/cli/floatnote-ctl.mjs set --id claude-$(basename \"$PWD\") --agent claude --state waiting --msg \"等待确认或补充输入\""
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node /path/to/floating-note/cli/floatnote-ctl.mjs set --id claude-$(basename \"$PWD\") --agent claude --state done --msg \"本轮任务已完成，待验收\""
+          }
+        ]
+      }
+    ]
+  }
+}
