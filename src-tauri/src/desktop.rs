@@ -1,7 +1,12 @@
 use crate::{
+    anki::{self, FieldMapping, VocabImportPreview},
     geometry,
     status::{self, AgentStatusView},
-    storage::{Config, ImportPreview, ScreenPosition, StatusHudConfig, Store, DEFAULT_SHORTCUT},
+    storage::{
+        Config, ImportPreview, ScreenPosition, StatusHudConfig, Store, VocabWidgetConfig,
+        WidgetsConfig, DEFAULT_SHORTCUT,
+    },
+    vocab::{self, VocabSnapshot},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -55,6 +60,7 @@ struct Desktop {
     sequence: AtomicU64,
     positions: mpsc::Sender<ScreenPosition>,
     note_lock: Mutex<()>,
+    vocab_lock: Mutex<()>,
 }
 
 #[derive(Serialize)]
@@ -70,13 +76,17 @@ struct Snapshot {
     history_warning: Option<String>,
     statuses: Vec<AgentStatusView>,
     status_hud: StatusHudConfig,
+    widgets: WidgetsConfig,
+    vocab: VocabSnapshot,
 }
 
 #[tauri::command]
 fn load_state(state: State<'_, Desktop>) -> Reply<Snapshot> {
     let config = state.config.lock().map_err(message)?.clone();
     let status_hud = config.status_hud.clone();
+    let widgets = config.widgets.clone();
     let statuses = status::read_statuses(&state.store.dir, &status_hud, status::now_unix_secs());
+    let vocab = vocab::load_snapshot(&state.store.dir, &widgets.vocab, vocab::now_unix_secs());
     Ok(Snapshot {
         text: state.store.load_notes()?,
         shortcut: config.shortcut.clone(),
@@ -88,7 +98,274 @@ fn load_state(state: State<'_, Desktop>) -> Reply<Snapshot> {
         history_warning: state.history_warning.lock().map_err(message)?.clone(),
         statuses,
         status_hud,
+        widgets,
+        vocab,
     })
+}
+
+fn broadcast_vocab(app: &AppHandle, snap: &VocabSnapshot) {
+    let _ = emit(app, NOTE, "vocab-changed", snap.clone());
+    let _ = emit(app, SETTINGS, "vocab-changed", snap.clone());
+}
+
+fn broadcast_widgets(app: &AppHandle, widgets: &WidgetsConfig) {
+    let _ = emit(app, NOTE, "widgets-changed", widgets.clone());
+    let _ = emit(app, SETTINGS, "widgets-changed", widgets.clone());
+}
+
+#[tauri::command]
+fn load_vocab(state: State<'_, Desktop>) -> Reply<VocabSnapshot> {
+    let vocab_cfg = state.config.lock().map_err(message)?.widgets.vocab.clone();
+    Ok(vocab::load_snapshot(
+        &state.store.dir,
+        &vocab_cfg,
+        vocab::now_unix_secs(),
+    ))
+}
+
+#[tauri::command]
+async fn pick_vocab_file(window: WebviewWindow) -> Reply<Option<String>> {
+    let (send, receive) = oneshot::channel();
+    window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_title("选择 Anki 牌组 (.apkg) 或词表 (.tsv / .csv / .txt)")
+        .add_filter("Anki 牌组 / 词表", &["apkg", "tsv", "txt", "csv"])
+        .set_parent(&window)
+        .pick_file(move |file| {
+            let _ = send.send(file);
+        });
+    let file = receive.await.map_err(message)?;
+    file.map(|path| {
+        path.into_path()
+            .map(|p| p.display().to_string())
+            .map_err(message)
+    })
+    .transpose()
+}
+
+#[tauri::command]
+async fn inspect_vocab_file(source: PathBuf) -> Reply<VocabImportPreview> {
+    tauri::async_runtime::spawn_blocking(move || anki::inspect_file(&source))
+        .await
+        .map_err(message)?
+}
+
+#[tauri::command]
+async fn import_vocab_file(
+    app: AppHandle,
+    source: PathBuf,
+    deck_name: String,
+    mapping: FieldMapping,
+) -> Reply<VocabSnapshot> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let _vocab = state.vocab_lock.lock().map_err(message)?;
+        let now = vocab::now_unix_secs();
+        vocab::import_deck_file(&state.store.dir, &source, &deck_name, &mapping, now)?;
+        let (widgets, vocab_cfg) = {
+            let mut cfg = state.config.lock().map_err(message)?;
+            let mut updated = cfg.clone();
+            updated.widgets.active_widget = Some("vocab".into());
+            updated.widgets.vocab.enabled = true;
+            updated.widgets.vocab.collapsed = false;
+            state.store.save_config(&updated)?;
+            *cfg = updated.clone();
+            (updated.widgets.clone(), updated.widgets.vocab)
+        };
+        let snap = vocab::load_snapshot(&state.store.dir, &vocab_cfg, vocab::now_unix_secs());
+        broadcast_widgets(&app, &widgets);
+        broadcast_vocab(&app, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn import_sample_vocab(app: AppHandle) -> Reply<VocabSnapshot> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let _vocab = state.vocab_lock.lock().map_err(message)?;
+        let now = vocab::now_unix_secs();
+        vocab::import_sample_deck(&state.store.dir, now)?;
+        let (widgets, vocab_cfg) = {
+            let mut cfg = state.config.lock().map_err(message)?;
+            let mut updated = cfg.clone();
+            updated.widgets.active_widget = Some("vocab".into());
+            updated.widgets.vocab.enabled = true;
+            updated.widgets.vocab.collapsed = false;
+            state.store.save_config(&updated)?;
+            *cfg = updated.clone();
+            (updated.widgets.clone(), updated.widgets.vocab)
+        };
+        let snap = vocab::load_snapshot(&state.store.dir, &vocab_cfg, vocab::now_unix_secs());
+        broadcast_widgets(&app, &widgets);
+        broadcast_vocab(&app, &snap);
+        Ok(snap)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+fn review_vocab_card(
+    app: AppHandle,
+    state: State<'_, Desktop>,
+    card_id: String,
+    rating: u8,
+) -> Reply<VocabSnapshot> {
+    let _vocab = state.vocab_lock.lock().map_err(message)?;
+    let vocab_cfg = state.config.lock().map_err(message)?.widgets.vocab.clone();
+    let snap = vocab::review_card(
+        &state.store.dir,
+        &card_id,
+        rating,
+        &vocab_cfg,
+        vocab::now_unix_secs(),
+    )?;
+    broadcast_vocab(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn skip_vocab_card(
+    app: AppHandle,
+    state: State<'_, Desktop>,
+    card_id: String,
+) -> Reply<VocabSnapshot> {
+    let _vocab = state.vocab_lock.lock().map_err(message)?;
+    let vocab_cfg = state.config.lock().map_err(message)?.widgets.vocab.clone();
+    let snap = vocab::skip_card(
+        &state.store.dir,
+        &card_id,
+        &vocab_cfg,
+        vocab::now_unix_secs(),
+    )?;
+    broadcast_vocab(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn study_more_vocab(
+    app: AppHandle,
+    state: State<'_, Desktop>,
+    extra: u32,
+) -> Reply<VocabSnapshot> {
+    let _vocab = state.vocab_lock.lock().map_err(message)?;
+    let vocab_cfg = state.config.lock().map_err(message)?.widgets.vocab.clone();
+    let snap = vocab::study_more(
+        &state.store.dir,
+        extra,
+        &vocab_cfg,
+        vocab::now_unix_secs(),
+    )?;
+    broadcast_vocab(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn select_vocab_deck(
+    app: AppHandle,
+    state: State<'_, Desktop>,
+    deck_id: String,
+) -> Reply<VocabSnapshot> {
+    let _vocab = state.vocab_lock.lock().map_err(message)?;
+    let (widgets, vocab_cfg) = {
+        let mut cfg = state.config.lock().map_err(message)?;
+        let mut updated = cfg.clone();
+        updated.widgets.active_widget = Some("vocab".into());
+        updated.widgets.vocab.enabled = true;
+        updated.widgets.vocab.collapsed = false;
+        state.store.save_config(&updated)?;
+        *cfg = updated.clone();
+        (updated.widgets.clone(), updated.widgets.vocab)
+    };
+    let snap = vocab::select_deck(
+        &state.store.dir,
+        &deck_id,
+        &vocab_cfg,
+        vocab::now_unix_secs(),
+    )?;
+    broadcast_widgets(&app, &widgets);
+    broadcast_vocab(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn delete_vocab_deck(
+    app: AppHandle,
+    state: State<'_, Desktop>,
+    deck_id: String,
+) -> Reply<VocabSnapshot> {
+    let _vocab = state.vocab_lock.lock().map_err(message)?;
+    let vocab_cfg = state.config.lock().map_err(message)?.widgets.vocab.clone();
+    let snap = vocab::delete_deck(
+        &state.store.dir,
+        &deck_id,
+        &vocab_cfg,
+        vocab::now_unix_secs(),
+    )?;
+    if snap.decks.is_empty() {
+        let mut cfg = state.config.lock().map_err(message)?;
+        let mut updated = cfg.clone();
+        if updated.widgets.active_widget.as_deref() == Some("vocab") {
+            updated.widgets.active_widget = None;
+            state.store.save_config(&updated)?;
+            *cfg = updated.clone();
+            drop(cfg);
+            broadcast_widgets(&app, &updated.widgets);
+        }
+    }
+    broadcast_vocab(&app, &snap);
+    Ok(snap)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WidgetsPatch {
+    active_widget: Option<Option<String>>,
+    vocab: Option<VocabWidgetConfig>,
+}
+
+#[tauri::command]
+fn save_widgets_config(
+    app: AppHandle,
+    state: State<'_, Desktop>,
+    patch: WidgetsPatch,
+) -> Reply<WidgetsConfig> {
+    let (widgets, snap) = {
+        let mut current = state.config.lock().map_err(message)?;
+        let mut next = current.clone();
+        if let Some(active) = patch.active_widget {
+            next.widgets.active_widget = active;
+        }
+        if let Some(mut v) = patch.vocab {
+            v.daily_new_limit = v.daily_new_limit.clamp(1, 200);
+            next.widgets.vocab = v;
+        }
+        state.store.save_config(&next)?;
+        *current = next.clone();
+        let snap = vocab::load_snapshot(
+            &state.store.dir,
+            &next.widgets.vocab,
+            vocab::now_unix_secs(),
+        );
+        (next.widgets, snap)
+    };
+    broadcast_widgets(&app, &widgets);
+    broadcast_vocab(&app, &snap);
+    Ok(widgets)
+}
+
+#[tauri::command]
+fn read_vocab_audio(
+    state: State<'_, Desktop>,
+    deck_id: String,
+    card_id: String,
+) -> Reply<Option<String>> {
+    vocab::read_audio_data_url(&state.store.dir, &deck_id, &card_id)
 }
 
 #[tauri::command]
@@ -480,7 +757,7 @@ fn restart_app(app: AppHandle) -> Reply<()> {
 
 #[tauri::command]
 async fn open_panel(app: AppHandle, tab: String) -> Reply<()> {
-    if !matches!(tab.as_str(), "style" | "hotkey" | "history" | "data") {
+    if !matches!(tab.as_str(), "style" | "hotkey" | "history" | "vocab" | "data") {
         return Err("无效设置页".into());
     }
     if let Some(window) = app.get_webview_window(SETTINGS) {
@@ -510,6 +787,7 @@ fn install_tray(app: &AppHandle) -> tauri::Result<()> {
         .text("tray-style", "外观设置…")
         .text("tray-hotkey", "快捷键设置…")
         .text("tray-history", "查看变更记录…")
+        .text("tray-vocab", "背单词与词库…")
         .text("tray-data", "数据与导入…")
         .separator()
         .text("tray-restart", "重新启动")
@@ -596,6 +874,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         exiting: AtomicBool::new(false),
         positions,
         note_lock: Mutex::new(()),
+        vocab_lock: Mutex::new(()),
     });
     if let Some(key) = shortcut {
         if app.global_shortcut().register(key).is_ok() {
@@ -717,6 +996,18 @@ pub fn run() {
             load_statuses,
             clear_status,
             clear_finished_statuses,
+            load_vocab,
+            pick_vocab_file,
+            inspect_vocab_file,
+            import_vocab_file,
+            import_sample_vocab,
+            review_vocab_card,
+            skip_vocab_card,
+            study_more_vocab,
+            select_vocab_deck,
+            delete_vocab_deck,
+            save_widgets_config,
+            read_vocab_audio,
             save_note,
             save_config,
             set_shortcut,

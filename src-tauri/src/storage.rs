@@ -60,6 +60,49 @@ impl Default for StatusHudConfig {
     }
 }
 
+fn default_daily_new_limit() -> u32 {
+    20
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VocabWidgetConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub auto_show_on_agent_running: bool,
+    #[serde(default = "default_daily_new_limit")]
+    pub daily_new_limit: u32,
+    #[serde(default = "default_true")]
+    pub show_example: bool,
+    #[serde(default)]
+    pub auto_play_audio: bool,
+}
+
+impl Default for VocabWidgetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            collapsed: false,
+            auto_show_on_agent_running: false,
+            daily_new_limit: 20,
+            show_example: true,
+            auto_play_audio: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WidgetsConfig {
+    #[serde(default)]
+    pub active_widget: Option<String>,
+    #[serde(default)]
+    pub vocab: VocabWidgetConfig,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub x: Option<i32>,
@@ -74,6 +117,8 @@ pub struct Config {
     pub shortcut: String,
     #[serde(default, rename = "statusHud")]
     pub status_hud: StatusHudConfig,
+    #[serde(default)]
+    pub widgets: WidgetsConfig,
 }
 
 impl Default for Config {
@@ -89,6 +134,7 @@ impl Default for Config {
             outline: true,
             shortcut: DEFAULT_SHORTCUT.into(),
             status_hud: StatusHudConfig::default(),
+            widgets: WidgetsConfig::default(),
         }
     }
 }
@@ -130,6 +176,12 @@ impl Config {
                     default_ttl_sec: parsed.default_ttl_sec.max(1),
                     ..parsed
                 };
+            }
+        }
+        if let Some(widgets) = raw.get("widgets") {
+            if let Ok(mut parsed) = serde_json::from_value::<WidgetsConfig>(widgets.clone()) {
+                parsed.vocab.daily_new_limit = parsed.vocab.daily_new_limit.clamp(1, 200);
+                cfg.widgets = parsed;
             }
         }
         let mut warning = None;

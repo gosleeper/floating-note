@@ -27,6 +27,79 @@ export interface StatusHudConfig {
   pulseOnChange: boolean;
 }
 
+export interface VocabWidgetConfig {
+  enabled: boolean;
+  collapsed: boolean;
+  autoShowOnAgentRunning: boolean;
+  dailyNewLimit: number;
+  showExample: boolean;
+  autoPlayAudio: boolean;
+}
+
+export interface WidgetsConfig {
+  activeWidget: string | null;
+  vocab: VocabWidgetConfig;
+}
+
+export interface IntervalHints {
+  again: string;
+  hard: string;
+  good: string;
+  easy: string;
+}
+
+export interface VocabCardView {
+  id: string;
+  deckId: string;
+  front: string;
+  phonetic: string | null;
+  back: string;
+  example: string | null;
+  hasAudio: boolean;
+  isNew: boolean;
+  intervalHints: IntervalHints;
+}
+
+export interface VocabDeckSummary {
+  id: string;
+  name: string;
+  sourceFormat: string;
+  totalCards: number;
+  dueCount: number;
+  newCount: number;
+  masteredCount: number;
+}
+
+export interface VocabSnapshot {
+  decks: VocabDeckSummary[];
+  activeDeckId: string | null;
+  activeDeckName: string | null;
+  currentCard: VocabCardView | null;
+  dueCount: number;
+  newRemaining: number;
+  reviewedToday: number;
+  totalCards: number;
+  nextDueInSec: number | null;
+}
+
+export interface FieldMapping {
+  front: number;
+  phonetic: number | null;
+  back: number;
+  example: number | null;
+}
+
+export interface VocabImportPreview {
+  sourcePath: string;
+  format: string;
+  suggestedDeckName: string;
+  totalNotes: number;
+  fieldNames: string[];
+  suggestedMapping: FieldMapping;
+  sampleRows: string[][];
+  audioCount: number;
+}
+
 export interface NoteState {
   text: string;
   config: Appearance;
@@ -38,6 +111,8 @@ export interface NoteState {
   historyWarning: string | null;
   statuses: AgentStatus[];
   statusHud: StatusHudConfig;
+  widgets: WidgetsConfig;
+  vocab: VocabSnapshot;
 }
 
 export const loadState = () => invoke<NoteState>("load_state");

@@ -16,6 +16,9 @@ serde_json = "1"
 tempfile = "3"
 chrono = "0.4"
 tokio = { version = "1", features = ["sync", "time"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+ruzstd = "0.7"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [profile.release]
 opt-level = "s"
