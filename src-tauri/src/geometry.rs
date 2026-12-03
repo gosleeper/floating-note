@@ -1,6 +1,8 @@
 use crate::storage::{Config, ScreenPosition};
 use serde::Serialize;
-use tauri::{LogicalSize, Monitor, PhysicalPosition, WebviewWindow};
+use tauri::{LogicalSize, Monitor, PhysicalPosition, PhysicalSize, WebviewWindow};
+
+const MIN_VISIBLE_LOGICAL_PX: f64 = 40.0;
 
 #[derive(Clone, Copy, Serialize)]
 pub struct NoteSize {
@@ -29,9 +31,65 @@ pub fn fit(window: &WebviewWindow, width: i32, height: u32) -> tauri::Result<Not
     }
     if let Some(monitor) = &monitor {
         let position = window.outer_position()?;
-        move_inside(window, monitor, position)?;
+        keep_reachable(window, monitor, position)?;
     }
     Ok(size)
+}
+
+fn clamp_reachable(
+    desired: PhysicalPosition<i32>,
+    window_size: PhysicalSize<u32>,
+    work_origin: PhysicalPosition<i32>,
+    work_size: PhysicalSize<u32>,
+    min_visible: u32,
+) -> PhysicalPosition<i32> {
+    let vis_w = min_visible
+        .min(window_size.width.max(1))
+        .min(work_size.width.max(1)) as i32;
+    let vis_h = min_visible
+        .min(window_size.height.max(1))
+        .min(work_size.height.max(1)) as i32;
+    let min_x = work_origin.x - window_size.width as i32 + vis_w;
+    let max_x = work_origin.x + work_size.width as i32 - vis_w;
+    let min_y = work_origin.y - window_size.height as i32 + vis_h;
+    let max_y = work_origin.y + work_size.height as i32 - vis_h;
+    PhysicalPosition::new(
+        desired.x.clamp(min_x, max_x.max(min_x)),
+        desired.y.clamp(min_y, max_y.max(min_y)),
+    )
+}
+
+fn has_visible_overlap(
+    point: PhysicalPosition<i32>,
+    window_size: PhysicalSize<u32>,
+    work_origin: PhysicalPosition<i32>,
+    work_size: PhysicalSize<u32>,
+    min_visible: u32,
+) -> bool {
+    let min_vis = i64::from(min_visible.min(window_size.width.max(1)).min(work_size.width.max(1)));
+    let min_vis_h = i64::from(min_visible.min(window_size.height.max(1)).min(work_size.height.max(1)));
+    let ox1 = i64::from(point.x).max(i64::from(work_origin.x));
+    let oy1 = i64::from(point.y).max(i64::from(work_origin.y));
+    let ox2 = (i64::from(point.x) + i64::from(window_size.width))
+        .min(i64::from(work_origin.x) + i64::from(work_size.width));
+    let oy2 = (i64::from(point.y) + i64::from(window_size.height))
+        .min(i64::from(work_origin.y) + i64::from(work_size.height));
+    (ox2 - ox1) >= min_vis && (oy2 - oy1) >= min_vis_h
+}
+
+fn keep_reachable(
+    window: &WebviewWindow,
+    monitor: &Monitor,
+    desired: PhysicalPosition<i32>,
+) -> tauri::Result<()> {
+    let work = monitor.work_area();
+    let window_size = window.outer_size()?;
+    let min_visible = (MIN_VISIBLE_LOGICAL_PX * monitor.scale_factor()).round().max(1.0) as u32;
+    let position = clamp_reachable(desired, window_size, work.position, work.size, min_visible);
+    if window.outer_position()? != position {
+        window.set_position(position)?;
+    }
+    Ok(())
 }
 
 fn move_inside(
@@ -113,7 +171,7 @@ pub fn restore(window: &WebviewWindow, config: &Config, reset: bool) -> tauri::R
         }
     }
     if let Some((monitor, point)) = target {
-        return move_inside(window, monitor, point);
+        return keep_reachable(window, monitor, point);
     }
 
     let monitor = if reset {
@@ -147,11 +205,72 @@ fn in_work_area(
 
 pub fn recover_if_offscreen(window: &WebviewWindow, config: &Config) -> tauri::Result<()> {
     let point = window.outer_position()?;
+    let window_size = window.outer_size()?;
     if !window.available_monitors()?.iter().any(|monitor| {
         let work = monitor.work_area();
-        in_work_area(point, work.position, work.size.width, work.size.height)
+        let min_visible = (MIN_VISIBLE_LOGICAL_PX * monitor.scale_factor()).round().max(1.0) as u32;
+        has_visible_overlap(point, window_size, work.position, work.size, min_visible)
     }) {
-        restore(window, config, false)?;
+        restore(window, config, true)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_reachable_allows_dragging_mostly_offscreen_on_all_edges() {
+        let work_pos = PhysicalPosition::new(0, 0);
+        let work_size = PhysicalSize::new(1920, 1080);
+        let win_size = PhysicalSize::new(360, 240);
+
+        // Dragged mostly off left & top edges -> keeps 40px strip visible
+        assert_eq!(
+            clamp_reachable(PhysicalPosition::new(-500, -400), win_size, work_pos, work_size, 40),
+            PhysicalPosition::new(-320, -200)
+        );
+        // Dragged mostly off right & bottom edges -> keeps 40px strip visible
+        assert_eq!(
+            clamp_reachable(PhysicalPosition::new(2200, 1300), win_size, work_pos, work_size, 40),
+            PhysicalPosition::new(1880, 1040)
+        );
+        // Partially offscreen within limit -> preserved untouched
+        assert_eq!(
+            clamp_reachable(PhysicalPosition::new(1720, 920), win_size, work_pos, work_size, 40),
+            PhysicalPosition::new(1720, 920)
+        );
+    }
+
+    #[test]
+    fn visible_overlap_accepts_edge_docked_and_rejects_disconnected_monitor() {
+        let work_pos = PhysicalPosition::new(0, 0);
+        let work_size = PhysicalSize::new(1920, 1080);
+        let win_size = PhysicalSize::new(360, 240);
+
+        // Half hidden on top-left and bottom-right still has >=40px overlap
+        assert!(has_visible_overlap(
+            PhysicalPosition::new(-300, -180),
+            win_size,
+            work_pos,
+            work_size,
+            40
+        ));
+        assert!(has_visible_overlap(
+            PhysicalPosition::new(1880, 1040),
+            win_size,
+            work_pos,
+            work_size,
+            40
+        ));
+        // Completely offscreen (e.g. disconnected external monitor)
+        assert!(!has_visible_overlap(
+            PhysicalPosition::new(2560, 100),
+            win_size,
+            work_pos,
+            work_size,
+            40
+        ));
+    }
 }
