@@ -15,8 +15,10 @@ FloatNote 是一个常驻桌面的透明悬浮记事本。像桌面歌词一样�
 ## 功能
 
 - 随手记下 agent 分工、进度和待接手的工作
+- **Agent 状态 HUD**：监听本地 `status.d/` 状态投递箱，顶部紧凑显示多会话 `running / waiting / done / error` 实时状态与耗时，提供 `floatnote-ctl` CLI 与 Hook/扩展模板
+- **底部扩展卡片区（离线 Anki 背单词）**：无需安装 Anki 客户端，支持离线导入 `.apkg` / `.tsv` / `.csv` 词库与音频，透明卡片两态翻面复习（SM-2 调度），支持与 Agent 运行状态联动弹出
 - 无边框置顶，文字颜色、描边、字号、透明度和宽度都可调整
-- 便签内可以拖动和双击，位置和外观会记住
+- 便签内可以拖动（支持拖出屏幕边缘半隐藏，保留抓手）和双击编辑，位置和外观会记住
 - 全局快捷键随时收起或叫回便签，可在设置中改键
 - Windows 托盘和 macOS 菜单栏可以打开设置、重启和退出
 - 内容长到超过屏幕可用高度的 80% 时，可在便签里滚动
@@ -86,9 +88,14 @@ Windows 使用 `npm run tauri build -- --bundles nsis -- --locked` 生成安装�
 ## 项目结构
 
 ```text
-src/                     # 便签、设置和变更记录界面
-src-tauri/src/desktop.rs  # 窗口、托盘和全局快捷键
-src-tauri/src/geometry.rs # 窗口尺寸、定位与多显示器
-src-tauri/src/storage.rs  # 纯文本、配置、导入和 Git 历史
-.github/workflows/       # Windows、Apple Silicon 和 Intel Mac 构建
+src/                     # 便签、HUD、背单词卡片与设置界面
+cli/floatnote-ctl.mjs    # Agent 状态投递 CLI
+examples/                # Claude Code / Codex / Shell Wrapper 接入模板
+src-tauri/src/desktop.rs # 窗口、托盘、全局快捷键与命令入口
+src-tauri/src/geometry.rs# 窗口尺寸、半隐藏贴边定位与多显示器
+src-tauri/src/status.rs  # status.d/ 状态读取与校验
+src-tauri/src/anki.rs    # 离线 Anki .apkg / .tsv / .csv 解析与清洗
+src-tauri/src/vocab.rs   # 词库存储与 SM-2 复习调度
+src-tauri/src/storage.rs # 纯文本、配置、导入和 Git 历史
+.github/workflows/       # Windows、Apple Silicon 和 Intel Mac 构建与发版
 ```

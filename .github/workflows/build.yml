@@ -9,6 +9,7 @@ on:
         default: false
   push:
     branches: [main, 'codex/tauri-desktop']
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -145,3 +146,40 @@ jobs:
           name: FloatNote-Windows-x64-portable
           path: src-tauri/target/release/floatnote.exe
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: desktop
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Prepare release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          VERSION="${GITHUB_REF_NAME#v}"
+          cp artifacts/FloatNote-Windows-x64/*-setup.exe release-assets/
+          cp artifacts/FloatNote-Windows-x64-portable/floatnote.exe "release-assets/FloatNote_${VERSION}_x64-portable.exe"
+          cp artifacts/FloatNote-macOS-Apple-Silicon/*.dmg release-assets/
+          cp artifacts/FloatNote-macOS-Intel/*.dmg release-assets/
+          ls -la release-assets
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "FloatNote ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
