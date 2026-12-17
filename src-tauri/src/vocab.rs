@@ -2,7 +2,7 @@ use crate::anki::{self, FieldMapping, ImportedCard};
 use crate::storage::VocabWidgetConfig;
 use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,12 +14,18 @@ const WIDGETS_DIR: &str = "widgets";
 const VOCAB_DIR: &str = "vocab";
 const SOON_DUE_WINDOW_SECS: i64 = 15 * 60;
 
+fn default_deck_mode() -> String {
+    "flashcard".into()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DeckMeta {
     id: String,
     name: String,
     source_format: String,
+    #[serde(default = "default_deck_mode")]
+    mode: String,
     created_at: i64,
     total_cards: usize,
 }
@@ -57,6 +63,8 @@ struct DeckProgress {
     extra_new_quota: u32,
     #[serde(default)]
     skipped_ids: Vec<String>,
+    #[serde(default)]
+    browse_index: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -88,6 +96,7 @@ pub struct VocabDeckSummary {
     pub id: String,
     pub name: String,
     pub source_format: String,
+    pub mode: String,
     pub total_cards: usize,
     pub due_count: usize,
     pub new_count: usize,
@@ -100,6 +109,8 @@ pub struct VocabSnapshot {
     pub decks: Vec<VocabDeckSummary>,
     pub active_deck_id: Option<String>,
     pub active_deck_name: Option<String>,
+    pub active_mode: String,
+    pub current_index: usize,
     pub current_card: Option<VocabCardView>,
     pub due_count: usize,
     pub new_remaining: usize,
@@ -407,6 +418,7 @@ fn summarize_deck(
         id: meta.id.clone(),
         name: meta.name.clone(),
         source_format: meta.source_format.clone(),
+        mode: meta.mode.clone(),
         total_cards: cards.len(),
         due_count,
         new_count,
@@ -425,6 +437,8 @@ pub fn load_snapshot(
             decks: Vec::new(),
             active_deck_id: None,
             active_deck_name: None,
+            active_mode: "flashcard".into(),
+            current_index: 0,
             current_card: None,
             due_count: 0,
             new_remaining: 0,
@@ -445,6 +459,7 @@ pub fn load_snapshot(
     let mut active_cards: Vec<ImportedCard> = Vec::new();
     let mut active_progress = DeckProgress::default();
     let mut active_name: Option<String> = None;
+    let mut active_mode = "flashcard".to_owned();
 
     for meta in &index.decks {
         let cards = read_deck_cards(data_dir, &meta.id);
@@ -453,6 +468,7 @@ pub fn load_snapshot(
         summaries.push(summarize_deck(meta, &cards, &prog, now));
         if active_id.as_deref() == Some(meta.id.as_str()) {
             active_name = Some(meta.name.clone());
+            active_mode = meta.mode.clone();
             active_cards = cards;
             active_progress = prog;
         }
@@ -463,6 +479,8 @@ pub fn load_snapshot(
             decks: summaries,
             active_deck_id: None,
             active_deck_name: None,
+            active_mode: "flashcard".into(),
+            current_index: 0,
             current_card: None,
             due_count: 0,
             new_remaining: 0,
@@ -472,26 +490,69 @@ pub fn load_snapshot(
         };
     };
 
+    if active_mode == "browse" {
+        let total = active_cards.len();
+        let (current_index, current_card) = if total == 0 {
+            (0, None)
+        } else {
+            let idx = active_progress.browse_index % total;
+            let card = &active_cards[idx];
+            (
+                idx + 1,
+                Some(VocabCardView {
+                    id: card.id.clone(),
+                    deck_id: deck_id.clone(),
+                    front: card.front.clone(),
+                    phonetic: card.phonetic.clone(),
+                    back: card.back.clone(),
+                    example: card.example.clone(),
+                    has_audio: card.audio.is_some(),
+                    is_new: false,
+                    interval_hints: IntervalHints {
+                        again: String::new(),
+                        hard: String::new(),
+                        good: String::new(),
+                        easy: String::new(),
+                    },
+                }),
+            )
+        };
+        return VocabSnapshot {
+            decks: summaries,
+            active_deck_id: Some(deck_id),
+            active_deck_name: active_name,
+            active_mode,
+            current_index,
+            current_card,
+            due_count: 0,
+            new_remaining: total,
+            reviewed_today: active_progress.reviewed_count,
+            total_cards: total,
+            next_due_in_sec: None,
+        };
+    }
+
     let daily_quota = cfg.daily_new_limit.saturating_add(active_progress.extra_new_quota);
     let quota_left = daily_quota.saturating_sub(active_progress.new_introduced) as usize;
-    let skipped: HashSet<&str> = active_progress
+    let skip_order: HashMap<&str, usize> = active_progress
         .skipped_ids
         .iter()
-        .map(String::as_str)
+        .enumerate()
+        .map(|(order, id)| (id.as_str(), order + 1))
         .collect();
 
-    let mut due_candidates: Vec<(bool, i64, usize)> = Vec::new();
-    let mut new_candidates: Vec<(bool, usize)> = Vec::new();
-    let mut soon_candidates: Vec<(bool, i64, usize)> = Vec::new();
+    let mut due_candidates: Vec<(usize, i64, usize)> = Vec::new();
+    let mut new_candidates: Vec<(usize, usize)> = Vec::new();
+    let mut soon_candidates: Vec<(usize, i64, usize)> = Vec::new();
     let mut earliest_future_due: Option<i64> = None;
 
     for (idx, card) in active_cards.iter().enumerate() {
-        let is_skipped = skipped.contains(card.id.as_str());
+        let skip_rank = skip_order.get(card.id.as_str()).copied().unwrap_or(0);
         match active_progress.cards.get(&card.id) {
-            None => new_candidates.push((is_skipped, idx)),
+            None => new_candidates.push((skip_rank, idx)),
             Some(p) => {
                 if p.due_at <= now {
-                    due_candidates.push((is_skipped, p.due_at, idx));
+                    due_candidates.push((skip_rank, p.due_at, idx));
                 } else {
                     let delta = p.due_at - now;
                     earliest_future_due = Some(match earliest_future_due {
@@ -499,7 +560,7 @@ pub fn load_snapshot(
                         None => delta,
                     });
                     if delta <= SOON_DUE_WINDOW_SECS {
-                        soon_candidates.push((is_skipped, p.due_at, idx));
+                        soon_candidates.push((skip_rank, p.due_at, idx));
                     }
                 }
             }
@@ -539,6 +600,8 @@ pub fn load_snapshot(
         decks: summaries,
         active_deck_id: Some(deck_id),
         active_deck_name: active_name,
+        active_mode,
+        current_index: chosen_idx.map_or(0, |i| i + 1),
         current_card,
         due_count,
         new_remaining,
@@ -572,6 +635,7 @@ pub fn import_deck_file(
         id: deck_id.clone(),
         name: final_name,
         source_format: preview.format,
+        mode: default_deck_mode(),
         created_at: now,
         total_cards: cards.len(),
     };
@@ -624,6 +688,7 @@ pub fn import_sample_deck(data_dir: &Path, now: i64) -> Result<String, String> {
         id: deck_id.clone(),
         name: name.into(),
         source_format: "sample".into(),
+        mode: default_deck_mode(),
         created_at: now,
         total_cards: cards.len(),
     };
@@ -685,17 +750,61 @@ pub fn skip_card(
     now: i64,
 ) -> Result<VocabSnapshot, String> {
     let index = read_index(data_dir);
-    let deck_id = index
+    let deck = index
         .active_deck_id
-        .filter(|id| index.decks.iter().any(|d| &d.id == id))
-        .or_else(|| index.decks.first().map(|d| d.id.clone()))
+        .as_ref()
+        .and_then(|id| index.decks.iter().find(|d| &d.id == id))
+        .or_else(|| index.decks.first())
         .ok_or("当前没有激活的词库。")?;
+    if deck.mode == "browse" {
+        return step_card(data_dir, 1, cfg, now);
+    }
+
+    let deck_id = deck.id.clone();
+    let mut progress = read_progress(data_dir, &deck_id);
+    sync_progress_day(&mut progress, now);
+    progress.skipped_ids.retain(|id| id != card_id);
+    progress.skipped_ids.push(card_id.to_owned());
+    atomic_write_json(&progress_path(data_dir, &deck_id), &progress)?;
+    Ok(load_snapshot(data_dir, cfg, now))
+}
+
+pub fn step_card(
+    data_dir: &Path,
+    delta: i32,
+    cfg: &VocabWidgetConfig,
+    now: i64,
+) -> Result<VocabSnapshot, String> {
+    let index = read_index(data_dir);
+    let deck = index
+        .active_deck_id
+        .as_ref()
+        .and_then(|id| index.decks.iter().find(|d| &d.id == id))
+        .or_else(|| index.decks.first())
+        .ok_or("当前没有激活的词库。")?;
+    let deck_id = deck.id.clone();
+    let cards = read_deck_cards(data_dir, &deck_id);
+    let total = cards.len();
+    if total == 0 {
+        return Ok(load_snapshot(data_dir, cfg, now));
+    }
 
     let mut progress = read_progress(data_dir, &deck_id);
     sync_progress_day(&mut progress, now);
-    if !progress.skipped_ids.iter().any(|id| id == card_id) {
-        progress.skipped_ids.push(card_id.to_owned());
+
+    if deck.mode == "browse" {
+        let cur = (progress.browse_index % total) as isize;
+        let next = (cur + delta as isize).rem_euclid(total as isize) as usize;
+        progress.browse_index = next;
+    } else if delta >= 0 {
+        if let Some(cur) = load_snapshot(data_dir, cfg, now).current_card {
+            progress.skipped_ids.retain(|id| id != &cur.id);
+            progress.skipped_ids.push(cur.id);
+        }
+    } else {
+        progress.skipped_ids.pop();
     }
+
     atomic_write_json(&progress_path(data_dir, &deck_id), &progress)?;
     Ok(load_snapshot(data_dir, cfg, now))
 }
@@ -925,5 +1034,69 @@ mod tests {
         let s3 = skip_card(dir.path(), &c2.id, &cfg, now + 2).unwrap();
         let c3 = s3.current_card.unwrap();
         assert_eq!(c3.front, "resilient");
+    }
+
+    #[test]
+    fn browse_mode_steps_forward_backward_and_switches_without_losing_vocab() {
+        let dir = tempdir().unwrap();
+        let now = 1_765_000_000;
+        let cfg = VocabWidgetConfig::default();
+        let vocab_id = import_sample_deck(dir.path(), now).unwrap();
+
+        let browse_id = "leetcode-hot-100".to_owned();
+        let browse_cards = vec![
+            ImportedCard {
+                id: "lc-1".into(),
+                front: "1. 两数之和".into(),
+                phonetic: Some("简单 · 哈希".into()),
+                back: "给定数组 nums 和 target".into(),
+                example: None,
+                audio: None,
+                tags: vec!["leetcode".into()],
+            },
+            ImportedCard {
+                id: "lc-49".into(),
+                front: "49. 字母异位词分组".into(),
+                phonetic: Some("中等 · 哈希".into()),
+                back: "给你一个字符串数组".into(),
+                example: None,
+                audio: None,
+                tags: vec!["leetcode".into()],
+            },
+        ];
+        atomic_write_json(&deck_path(dir.path(), &browse_id), &browse_cards).unwrap();
+        atomic_write_json(&progress_path(dir.path(), &browse_id), &DeckProgress::default()).unwrap();
+
+        let mut index = read_index(dir.path());
+        index.decks.push(DeckMeta {
+            id: browse_id.clone(),
+            name: "力扣热题 100".into(),
+            source_format: "leetcode".into(),
+            mode: "browse".into(),
+            created_at: now,
+            total_cards: browse_cards.len(),
+        });
+        index.active_deck_id = Some(browse_id.clone());
+        atomic_write_json(&index_path(dir.path()), &index).unwrap();
+
+        let s1 = load_snapshot(dir.path(), &cfg, now);
+        assert_eq!(s1.active_mode, "browse");
+        assert_eq!(s1.current_index, 1);
+        assert_eq!(s1.current_card.as_ref().unwrap().front, "1. 两数之和");
+
+        let s2 = step_card(dir.path(), 1, &cfg, now + 1).unwrap();
+        assert_eq!(s2.current_index, 2);
+        assert_eq!(s2.current_card.as_ref().unwrap().front, "49. 字母异位词分组");
+
+        // Wrap around backward from 1 -> 2
+        let s3 = step_card(dir.path(), -1, &cfg, now + 2).unwrap();
+        assert_eq!(s3.current_index, 1);
+        let s4 = step_card(dir.path(), -1, &cfg, now + 3).unwrap();
+        assert_eq!(s4.current_index, 2);
+
+        // Switch back to flashcard deck without losing browse deck
+        let sv = select_deck(dir.path(), &vocab_id, &cfg, now + 4).unwrap();
+        assert_eq!(sv.active_mode, "flashcard");
+        assert_eq!(sv.decks.len(), 2);
     }
 }

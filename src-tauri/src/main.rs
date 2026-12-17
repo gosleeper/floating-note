@@ -5,6 +5,7 @@ mod desktop;
 mod geometry;
 mod status;
 mod storage;
+mod updater;
 mod vocab;
 
 fn main() {

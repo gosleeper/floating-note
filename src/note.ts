@@ -9,6 +9,9 @@ import {
   shortcutLabel,
   type AgentStatus,
   type Appearance,
+  type UpdateConfig,
+  type UpdateInfo,
+  type UpdateProgress,
   type VocabCardView,
   type VocabSnapshot,
   type WidgetsConfig,
@@ -38,7 +41,7 @@ export async function startNote(root: HTMLElement) {
   let widgets: WidgetsConfig = state.widgets ?? {
     activeWidget: null,
     vocab: {
-      enabled: true,
+      enabled: false,
       collapsed: false,
       autoShowOnAgentRunning: false,
       dailyNewLimit: 20,
@@ -46,10 +49,20 @@ export async function startNote(root: HTMLElement) {
       autoPlayAudio: false,
     },
   };
+  let updateConfig: UpdateConfig = state.updateConfig ?? {
+    autoCheck: true,
+    skippedVersion: null,
+  };
+  let updateInfo: UpdateInfo | null = state.updateInfo ?? null;
+  let updateProgress: UpdateProgress | null = null;
+  let updateDismissed = false;
+  let updateBusy = false;
   let vocab: VocabSnapshot = state.vocab ?? {
     decks: [],
     activeDeckId: null,
     activeDeckName: null,
+    activeMode: "flashcard",
+    currentIndex: 0,
     currentCard: null,
     dueCount: 0,
     newRemaining: 0,
@@ -58,6 +71,7 @@ export async function startNote(root: HTMLElement) {
     nextDueInSec: null,
   };
   let vocabFlipped = false;
+  let browseExpanded = true;
   let lastCardKey = "";
   let vocabBusy = false;
   let currentAudio: HTMLAudioElement | undefined;
@@ -73,6 +87,7 @@ export async function startNote(root: HTMLElement) {
       <div id="measure" aria-hidden="true"></div>
       <div id="widget-slot" aria-label="扩展卡片区" hidden></div>
       <div id="notices" hidden>
+        <div id="update-banner" class="update-banner" aria-live="polite" hidden></div>
         <button id="migration-warning" class="warning" title="关闭迁移提示" aria-live="polite" hidden></button>
         <button id="history-warning" class="warning" title="关闭历史提示" aria-live="polite" hidden></button>
         <button id="shortcut-warning" class="warning" title="关闭快捷键提示" aria-live="polite" hidden></button>
@@ -86,18 +101,175 @@ export async function startNote(root: HTMLElement) {
   const measure = element("measure");
   const widgetSlot = element("widget-slot");
   const notices = element("notices");
+  const updateBanner = element("update-banner");
   const warnings = Array.from(notices.querySelectorAll<HTMLButtonElement>(".warning"));
+  function syncNoticesVisibility() {
+    notices.hidden = warnings.every(button => button.hidden) && updateBanner.hidden;
+  }
   function message(id: string, text: string) {
     const warning = element(`${id}-warning`);
     warning.textContent = text;
     warning.hidden = !text;
-    notices.hidden = warnings.every(button => button.hidden);
+    syncNoticesVisibility();
     scheduleFit();
   }
   for (const warning of warnings) {
     warning.onclick = () => message(warning.id.replace(/-warning$/, ""), "");
   }
   const report = (error: unknown) => message("action", String(error));
+
+  function bannerBtn(label: string, className: string, onClick: () => void) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = className;
+    btn.textContent = label;
+    btn.onmousedown = event => {
+      if (editing) event.preventDefault();
+    };
+    btn.onclick = event => {
+      event.stopPropagation();
+      onClick();
+    };
+    return btn;
+  }
+
+  function startOnlineUpdate() {
+    if (updateBusy) return;
+    updateBusy = true;
+    updateDismissed = false;
+    updateProgress = {
+      stage: "downloading",
+      downloaded: 0,
+      total: updateInfo?.assetSize ?? null,
+      percent: 0,
+      message: "正在准备下载更新…",
+    };
+    renderUpdateBanner();
+    void invoke("install_update")
+      .catch(error => {
+        if (!updateProgress || updateProgress.stage !== "error") {
+          updateProgress = {
+            stage: "error",
+            downloaded: 0,
+            total: updateInfo?.assetSize ?? null,
+            percent: null,
+            message: String(error),
+          };
+        }
+      })
+      .finally(() => {
+        updateBusy = false;
+        renderUpdateBanner();
+      });
+  }
+
+  function renderUpdateBanner() {
+    updateBanner.innerHTML = "";
+    const hasPendingUpdate = Boolean(
+      updateInfo?.hasUpdate &&
+      updateInfo.latestVersion !== updateConfig.skippedVersion &&
+      !updateDismissed,
+    );
+    if (!updateProgress && !hasPendingUpdate) {
+      updateBanner.hidden = true;
+      syncNoticesVisibility();
+      scheduleFit();
+      return;
+    }
+
+    updateBanner.hidden = false;
+    if (updateProgress) {
+      const top = document.createElement("div");
+      top.className = "update-banner-row";
+      const text = document.createElement("span");
+      text.className = "update-banner-text";
+      text.textContent = updateProgress.message;
+      top.append(text);
+
+      if (updateProgress.stage === "error") {
+        const btns = document.createElement("div");
+        btns.className = "update-banner-actions";
+        if (updateInfo?.canOnlineUpdate) {
+          btns.append(bannerBtn("重试", "update-banner-btn is-primary", startOnlineUpdate));
+        }
+        btns.append(
+          bannerBtn("手动下载", "update-banner-btn", () => {
+            void invoke("open_release_page", { url: updateInfo?.releaseUrl ?? null }).catch(report);
+          }),
+          bannerBtn("×", "update-banner-btn", () => {
+            updateProgress = null;
+            updateDismissed = true;
+            renderUpdateBanner();
+          }),
+        );
+        top.append(btns);
+        updateBanner.append(top);
+      } else if (updateProgress.stage === "completed") {
+        const btns = document.createElement("div");
+        btns.className = "update-banner-actions";
+        btns.append(
+          bannerBtn("知道了", "update-banner-btn", () => {
+            updateProgress = null;
+            updateDismissed = true;
+            renderUpdateBanner();
+          }),
+        );
+        top.append(btns);
+        updateBanner.append(top);
+      } else {
+        updateBanner.append(top);
+        const track = document.createElement("div");
+        track.className = "update-banner-track";
+        const bar = document.createElement("div");
+        bar.className = `update-banner-bar${updateProgress.percent === null ? " is-indeterminate" : ""}`;
+        if (updateProgress.percent !== null) {
+          bar.style.width = `${Math.max(4, Math.min(100, updateProgress.percent))}%`;
+        }
+        track.append(bar);
+        updateBanner.append(track);
+      }
+    } else if (updateInfo) {
+      const top = document.createElement("div");
+      top.className = "update-banner-row";
+      const text = document.createElement("span");
+      text.className = "update-banner-text";
+      text.textContent = `发现新版本 v${updateInfo.latestVersion}`;
+      const btns = document.createElement("div");
+      btns.className = "update-banner-actions";
+      if (updateInfo.canOnlineUpdate) {
+        btns.append(bannerBtn("立即更新", "update-banner-btn is-primary", startOnlineUpdate));
+      } else {
+        btns.append(
+          bannerBtn("前往下载", "update-banner-btn is-primary", () => {
+            void invoke("open_release_page", { url: updateInfo?.releaseUrl ?? null }).catch(report);
+          }),
+        );
+      }
+      btns.append(
+        bannerBtn("详情", "update-banner-btn", () => {
+          void invoke("open_panel", { tab: "update" }).catch(report);
+        }),
+        bannerBtn("忽略", "update-banner-btn", () => {
+          const version = updateInfo?.latestVersion ?? "";
+          updateDismissed = true;
+          renderUpdateBanner();
+          if (version) {
+            void invoke<UpdateConfig>("skip_update_version", { version })
+              .then(next => {
+                updateConfig = next;
+                renderUpdateBanner();
+              })
+              .catch(report);
+          }
+        }),
+      );
+      top.append(text, btns);
+      updateBanner.append(top);
+    }
+
+    syncNoticesVisibility();
+    scheduleFit();
+  }
 
   let viewport: NoteSize = {
     width: Math.min(config.width, screen.availWidth || config.width),
@@ -300,6 +472,18 @@ export async function startNote(root: HTMLElement) {
       });
   }
 
+  function nextDeckInList() {
+    if (vocab.decks.length < 2) return null;
+    const idx = vocab.decks.findIndex(d => d.id === vocab.activeDeckId);
+    return vocab.decks[(idx + 1) % vocab.decks.length];
+  }
+
+  function switchToNextDeck() {
+    const target = nextDeckInList();
+    if (!target) return;
+    runVocabAction(() => invoke<VocabSnapshot>("select_vocab_deck", { deckId: target.id }));
+  }
+
   function renderWidgetSlot() {
     const vcfg = widgets.vocab;
     const hasDecks = vocab.decks.length > 0;
@@ -315,29 +499,35 @@ export async function startNote(root: HTMLElement) {
     }
     widgetSlot.hidden = false;
 
+    const isBrowse = vocab.activeMode === "browse";
     const card = vocab.currentCard;
     const cardKey = card ? `${card.deckId}:${card.id}` : "";
     if (cardKey !== lastCardKey) {
       lastCardKey = cardKey;
       vocabFlipped = false;
-      if (card && vcfg.autoPlayAudio && !vcfg.collapsed) {
+      if (card && !isBrowse && vcfg.autoPlayAudio && !vcfg.collapsed) {
         void playCardAudio(card);
       }
     }
 
-    const deckLabel = vocab.activeDeckName || "背单词";
+    const deckLabel = vocab.activeDeckName || (isBrowse ? "题库" : "背单词");
     const pendingTotal = vocab.dueCount + vocab.newRemaining;
+    const switchTarget = nextDeckInList();
+    const pillChar = isBrowse ? "题" : "词";
 
     if (vcfg.collapsed) {
+      const collapsedRow = document.createElement("div");
+      collapsedRow.className = "widget-collapsed-row";
       const collapsedBar = document.createElement("button");
       collapsedBar.type = "button";
       collapsedBar.className = "widget-collapsed";
-      collapsedBar.title = "点击展开背单词卡片";
-      collapsedBar.innerHTML = `<span class="widget-pill">词</span><span class="widget-collapsed-title"></span><span class="widget-collapsed-meta"></span>`;
+      collapsedBar.title = isBrowse ? "点击展开题目卡片" : "点击展开背单词卡片";
+      collapsedBar.innerHTML = `<span class="widget-pill"></span><span class="widget-collapsed-title"></span><span class="widget-collapsed-meta"></span>`;
+      collapsedBar.querySelector(".widget-pill")!.textContent = pillChar;
       collapsedBar.querySelector(".widget-collapsed-title")!.textContent = deckLabel;
-      collapsedBar.querySelector(".widget-collapsed-meta")!.textContent = card
-        ? `待学 ${pendingTotal} · 今日 ${vocab.reviewedToday} ▸`
-        : `今日已完成 (${vocab.reviewedToday}) ▸`;
+      collapsedBar.querySelector(".widget-collapsed-meta")!.textContent = isBrowse
+        ? `${vocab.currentIndex || 0}/${vocab.totalCards} · ${card ? card.front : "空"} ▸`
+        : (card ? `待学 ${pendingTotal} · 今日 ${vocab.reviewedToday} ▸` : `今日已完成 (${vocab.reviewedToday}) ▸`);
       collapsedBar.onmousedown = event => {
         if (editing) event.preventDefault();
       };
@@ -345,7 +535,39 @@ export async function startNote(root: HTMLElement) {
         event.stopPropagation();
         updateVocabConfig({ collapsed: false });
       };
-      widgetSlot.append(collapsedBar);
+      collapsedRow.append(collapsedBar);
+      if (switchTarget) {
+        const swBtn = document.createElement("button");
+        swBtn.type = "button";
+        swBtn.className = "widget-icon-btn widget-switch-btn";
+        swBtn.title = `切换到：${switchTarget.name}`;
+        swBtn.setAttribute("aria-label", `切换到 ${switchTarget.name}`);
+        swBtn.textContent = "⇄";
+        swBtn.disabled = vocabBusy;
+        swBtn.onmousedown = event => {
+          if (editing) event.preventDefault();
+        };
+        swBtn.onclick = event => {
+          event.stopPropagation();
+          switchToNextDeck();
+        };
+        collapsedRow.append(swBtn);
+      }
+      const hideBtn = document.createElement("button");
+      hideBtn.type = "button";
+      hideBtn.className = "widget-icon-btn";
+      hideBtn.title = "隐藏第三区（下次可在设置中重新打开）";
+      hideBtn.setAttribute("aria-label", "隐藏第三区");
+      hideBtn.textContent = "×";
+      hideBtn.onmousedown = event => {
+        if (editing) event.preventDefault();
+      };
+      hideBtn.onclick = event => {
+        event.stopPropagation();
+        updateVocabConfig({ enabled: false });
+      };
+      collapsedRow.append(hideBtn);
+      widgetSlot.append(collapsedRow);
       scheduleFit();
       return;
     }
@@ -357,54 +579,107 @@ export async function startNote(root: HTMLElement) {
     titleWrap.className = "widget-title-wrap";
     const badge = document.createElement("span");
     badge.className = "widget-pill";
-    badge.textContent = "词";
+    badge.textContent = pillChar;
     const deckTitle = document.createElement("span");
     deckTitle.className = "widget-deck-name";
     deckTitle.textContent = deckLabel;
     const counters = document.createElement("span");
     counters.className = "widget-counters";
-    counters.textContent = `复 ${vocab.dueCount} · 新 ${vocab.newRemaining} · 今 ${vocab.reviewedToday}`;
+    counters.textContent = isBrowse
+      ? `${vocab.currentIndex || 0}/${vocab.totalCards}`
+      : `复 ${vocab.dueCount} · 新 ${vocab.newRemaining} · 今 ${vocab.reviewedToday}`;
     titleWrap.append(badge, deckTitle, counters);
 
     const actions = document.createElement("div");
     actions.className = "widget-head-actions";
     if (card) {
-      const speakBtn = document.createElement("button");
-      speakBtn.type = "button";
-      speakBtn.className = "widget-icon-btn";
-      speakBtn.title = card.hasAudio ? "播放 Anki 音频" : "朗读单词";
-      speakBtn.setAttribute("aria-label", "朗读单词");
-      speakBtn.textContent = "🔊";
-      speakBtn.onmousedown = event => {
-        if (editing) event.preventDefault();
-      };
-      speakBtn.onclick = event => {
-        event.stopPropagation();
-        void playCardAudio(card);
-      };
+      if (isBrowse) {
+        const prevBtn = document.createElement("button");
+        prevBtn.type = "button";
+        prevBtn.className = "widget-icon-btn widget-next-btn";
+        prevBtn.title = "上一题";
+        prevBtn.setAttribute("aria-label", "上一题");
+        prevBtn.textContent = "‹ 上题";
+        prevBtn.disabled = vocabBusy;
+        prevBtn.onmousedown = event => {
+          if (editing) event.preventDefault();
+        };
+        prevBtn.onclick = event => {
+          event.stopPropagation();
+          runVocabAction(() => invoke<VocabSnapshot>("step_vocab_card", { delta: -1 }));
+        };
 
-      const nextBtn = document.createElement("button");
-      nextBtn.type = "button";
-      nextBtn.className = "widget-icon-btn widget-next-btn";
-      nextBtn.title = "切到下一个单词";
-      nextBtn.setAttribute("aria-label", "下一个单词");
-      nextBtn.textContent = "下一词 ›";
-      nextBtn.disabled = vocabBusy;
-      nextBtn.onmousedown = event => {
+        const nextBtn = document.createElement("button");
+        nextBtn.type = "button";
+        nextBtn.className = "widget-icon-btn widget-next-btn";
+        nextBtn.title = "下一题";
+        nextBtn.setAttribute("aria-label", "下一题");
+        nextBtn.textContent = "下题 ›";
+        nextBtn.disabled = vocabBusy;
+        nextBtn.onmousedown = event => {
+          if (editing) event.preventDefault();
+        };
+        nextBtn.onclick = event => {
+          event.stopPropagation();
+          runVocabAction(() => invoke<VocabSnapshot>("step_vocab_card", { delta: 1 }));
+        };
+        actions.append(prevBtn, nextBtn);
+      } else {
+        const speakBtn = document.createElement("button");
+        speakBtn.type = "button";
+        speakBtn.className = "widget-icon-btn";
+        speakBtn.title = card.hasAudio ? "播放 Anki 音频" : "朗读单词";
+        speakBtn.setAttribute("aria-label", "朗读单词");
+        speakBtn.textContent = "🔊";
+        speakBtn.onmousedown = event => {
+          if (editing) event.preventDefault();
+        };
+        speakBtn.onclick = event => {
+          event.stopPropagation();
+          void playCardAudio(card);
+        };
+
+        const nextBtn = document.createElement("button");
+        nextBtn.type = "button";
+        nextBtn.className = "widget-icon-btn widget-next-btn";
+        nextBtn.title = "切到下一个单词";
+        nextBtn.setAttribute("aria-label", "下一个单词");
+        nextBtn.textContent = "下一词 ›";
+        nextBtn.disabled = vocabBusy;
+        nextBtn.onmousedown = event => {
+          if (editing) event.preventDefault();
+        };
+        nextBtn.onclick = event => {
+          event.stopPropagation();
+          runVocabAction(() => invoke<VocabSnapshot>("skip_vocab_card", { cardId: card.id }));
+        };
+        actions.append(speakBtn, nextBtn);
+      }
+    }
+
+    if (switchTarget) {
+      const switchBtn = document.createElement("button");
+      switchBtn.type = "button";
+      switchBtn.className = "widget-icon-btn widget-switch-btn";
+      switchBtn.title = `切换到：${switchTarget.name}`;
+      switchBtn.setAttribute("aria-label", `切换到 ${switchTarget.name}`);
+      switchBtn.textContent = "⇄";
+      switchBtn.disabled = vocabBusy;
+      switchBtn.onmousedown = event => {
         if (editing) event.preventDefault();
       };
-      nextBtn.onclick = event => {
+      switchBtn.onclick = event => {
         event.stopPropagation();
-        runVocabAction(() => invoke<VocabSnapshot>("skip_vocab_card", { cardId: card.id }));
+        switchToNextDeck();
       };
-      actions.append(speakBtn, nextBtn);
+      actions.append(switchBtn);
     }
 
     const collapseBtn = document.createElement("button");
     collapseBtn.type = "button";
     collapseBtn.className = "widget-icon-btn";
-    collapseBtn.title = "收起背单词区";
-    collapseBtn.setAttribute("aria-label", "收起背单词区");
+    collapseBtn.title = "收起扩展区";
+    collapseBtn.setAttribute("aria-label", "收起扩展区");
     collapseBtn.textContent = "▾";
     collapseBtn.onmousedown = event => {
       if (editing) event.preventDefault();
@@ -417,8 +692,8 @@ export async function startNote(root: HTMLElement) {
     const settingsBtn = document.createElement("button");
     settingsBtn.type = "button";
     settingsBtn.className = "widget-icon-btn";
-    settingsBtn.title = "词库与背单词设置…";
-    settingsBtn.setAttribute("aria-label", "打开背单词设置");
+    settingsBtn.title = "词库与题库设置…";
+    settingsBtn.setAttribute("aria-label", "打开词库与题库设置");
     settingsBtn.textContent = "⚙";
     settingsBtn.onmousedown = event => {
       if (editing) event.preventDefault();
@@ -428,7 +703,21 @@ export async function startNote(root: HTMLElement) {
       void invoke("open_panel", { tab: "vocab" }).catch(report);
     };
 
-    actions.append(collapseBtn, settingsBtn);
+    const hideBtn = document.createElement("button");
+    hideBtn.type = "button";
+    hideBtn.className = "widget-icon-btn";
+    hideBtn.title = "隐藏第三区（下次可在设置中重新打开）";
+    hideBtn.setAttribute("aria-label", "隐藏第三区");
+    hideBtn.textContent = "×";
+    hideBtn.onmousedown = event => {
+      if (editing) event.preventDefault();
+    };
+    hideBtn.onclick = event => {
+      event.stopPropagation();
+      updateVocabConfig({ enabled: false });
+    };
+
+    actions.append(collapseBtn, settingsBtn, hideBtn);
     head.append(titleWrap, actions);
     widgetSlot.append(head);
 
@@ -437,30 +726,38 @@ export async function startNote(root: HTMLElement) {
       emptyBox.className = "vocab-done-box";
       const doneText = document.createElement("span");
       doneText.className = "vocab-done-text";
-      doneText.textContent = vocab.nextDueInSec
-        ? `今日已完成 ${vocab.reviewedToday} 张 · 下次复习约 ${formatWaitSeconds(vocab.nextDueInSec)} 后`
-        : `今日已完成 ${vocab.reviewedToday} 张`;
-      const moreBtn = document.createElement("button");
-      moreBtn.type = "button";
-      moreBtn.className = "vocab-rate-btn";
-      moreBtn.textContent = "再学 5 张";
-      moreBtn.disabled = vocabBusy;
-      moreBtn.onmousedown = event => {
-        if (editing) event.preventDefault();
-      };
-      moreBtn.onclick = event => {
-        event.stopPropagation();
-        runVocabAction(() => invoke<VocabSnapshot>("study_more_vocab", { extra: 5 }));
-      };
-      emptyBox.append(doneText, moreBtn);
+      doneText.textContent = isBrowse
+        ? "当前题库为空"
+        : (vocab.nextDueInSec
+            ? `今日已完成 ${vocab.reviewedToday} 张 · 下次复习约 ${formatWaitSeconds(vocab.nextDueInSec)} 后`
+            : `今日已完成 ${vocab.reviewedToday} 张`);
+      emptyBox.append(doneText);
+      if (!isBrowse) {
+        const moreBtn = document.createElement("button");
+        moreBtn.type = "button";
+        moreBtn.className = "vocab-rate-btn";
+        moreBtn.textContent = "再学 5 张";
+        moreBtn.disabled = vocabBusy;
+        moreBtn.onmousedown = event => {
+          if (editing) event.preventDefault();
+        };
+        moreBtn.onclick = event => {
+          event.stopPropagation();
+          runVocabAction(() => invoke<VocabSnapshot>("study_more_vocab", { extra: 5 }));
+        };
+        emptyBox.append(moreBtn);
+      }
       widgetSlot.append(emptyBox);
       scheduleFit();
       return;
     }
 
+    const showBody = isBrowse ? browseExpanded : vocabFlipped;
     const cardEl = document.createElement("div");
-    cardEl.className = `vocab-card${vocabFlipped ? " is-flipped" : ""}`;
-    cardEl.title = vocabFlipped ? "点击收起释义" : "点击查看释义（按住可拖动便签）";
+    cardEl.className = `vocab-card${showBody ? " is-flipped" : ""}${isBrowse ? " is-browse" : ""}`;
+    cardEl.title = isBrowse
+      ? (browseExpanded ? "点击标题折叠题目内容" : "点击展开题目内容")
+      : (vocabFlipped ? "点击收起释义" : "点击查看释义（按住可拖动便签）");
 
     const frontRow = document.createElement("div");
     frontRow.className = "vocab-front";
@@ -476,7 +773,7 @@ export async function startNote(root: HTMLElement) {
       frontRow.append(phoneticEl);
     }
 
-    if (!vocabFlipped) {
+    if (!isBrowse && !vocabFlipped) {
       const flipHint = document.createElement("span");
       flipHint.className = "vocab-flip-hint";
       flipHint.textContent = card.isNew ? "新词 · 点击翻面" : "点击翻面";
@@ -484,15 +781,15 @@ export async function startNote(root: HTMLElement) {
     }
     cardEl.append(frontRow);
 
-    if (vocabFlipped) {
+    if (showBody) {
       const backEl = document.createElement("div");
-      backEl.className = "vocab-back";
+      backEl.className = `vocab-back${isBrowse ? " is-browse" : ""}`;
       const meaningEl = document.createElement("div");
       meaningEl.className = "vocab-meaning";
       meaningEl.textContent = card.back;
       backEl.append(meaningEl);
 
-      if (vcfg.showExample && card.example) {
+      if (!isBrowse && vcfg.showExample && card.example) {
         const exampleEl = document.createElement("div");
         exampleEl.className = "vocab-example";
         exampleEl.textContent = card.example;
@@ -501,16 +798,25 @@ export async function startNote(root: HTMLElement) {
       cardEl.append(backEl);
     }
 
-    cardEl.addEventListener("click", event => {
-      if (dragMoved) return;
-      if (event.target instanceof Element && event.target.closest("button")) return;
-      event.stopPropagation();
-      vocabFlipped = !vocabFlipped;
-      renderWidgetSlot();
-    });
+    if (isBrowse) {
+      frontRow.addEventListener("click", event => {
+        if (dragMoved) return;
+        event.stopPropagation();
+        browseExpanded = !browseExpanded;
+        renderWidgetSlot();
+      });
+    } else {
+      cardEl.addEventListener("click", event => {
+        if (dragMoved) return;
+        if (event.target instanceof Element && event.target.closest("button")) return;
+        event.stopPropagation();
+        vocabFlipped = !vocabFlipped;
+        renderWidgetSlot();
+      });
+    }
     widgetSlot.append(cardEl);
 
-    if (vocabFlipped) {
+    if (!isBrowse && vocabFlipped) {
       const rateBar = document.createElement("div");
       rateBar.className = "vocab-rate-bar";
       const ratings: Array<{ rating: number; label: string; hint: string; cls: string }> = [
@@ -567,7 +873,9 @@ export async function startNote(root: HTMLElement) {
     const maxHudPx = Math.max(88, Math.floor((screen.availHeight || 800) * 0.28));
     hud.style.maxHeight = `${maxHudPx}px`;
     const hudHeight = hud.hidden ? 0 : Math.min(hud.scrollHeight, maxHudPx) + 6;
-    const maxWidgetPx = Math.max(110, Math.floor((screen.availHeight || 800) * 0.34));
+    const widgetRatio = vocab.activeMode === "browse" ? 0.44 : 0.34;
+    const widgetFloor = vocab.activeMode === "browse" ? 160 : 110;
+    const maxWidgetPx = Math.max(widgetFloor, Math.floor((screen.availHeight || 800) * widgetRatio));
     widgetSlot.style.maxHeight = `${maxWidgetPx}px`;
     const widgetHeight = widgetSlot.hidden ? 0 : Math.min(widgetSlot.scrollHeight, maxWidgetPx) + 6;
     const statusHeight = notices.hidden ? 0 : notices.scrollHeight + 4;
@@ -777,22 +1085,16 @@ export async function startNote(root: HTMLElement) {
     text: state.shortcutOk ? hideLabel(state.shortcut) : "隐藏便签",
     action: action(() => invoke("toggle_note")),
   });
-  const toggleVocabMenuLabel = () => widgets.vocab.enabled ? "隐藏背单词区" : "显示背单词区";
-  const toggleVocabMenu = await MenuItem.new({
-    id: "toggle-vocab",
-    text: toggleVocabMenuLabel(),
-    action: () => updateVocabConfig({ enabled: !widgets.vocab.enabled }),
-  });
   const menu = await Menu.new({ items: [
     { id: "edit", text: "编辑内容", action: () => showEditor() },
     hide,
-    toggleVocabMenu,
     { item: "Separator" },
     { id: "style", text: "文字样式…", action: panel("style") },
     { id: "hotkey", text: "快捷键设置…", action: panel("hotkey") },
     { id: "history", text: "查看变更记录…", action: panel("history") },
-    { id: "vocab", text: "背单词与词库…", action: panel("vocab") },
+    { id: "vocab", text: "词库与题库设置…", action: panel("vocab") },
     { id: "data", text: "数据与迁移…", action: panel("data") },
+    { id: "update", text: "检查更新…", action: panel("update") },
     { id: "position", text: "重置位置", action: action(() => invoke("reset_position")) },
     { item: "Separator" },
     { id: "restart", text: "重启", action: action(() => invoke("restart_app")) },
@@ -808,8 +1110,22 @@ export async function startNote(root: HTMLElement) {
   });
   await win.listen<WidgetsConfig>("widgets-changed", ({ payload }) => {
     widgets = payload;
-    void toggleVocabMenu.setText(toggleVocabMenuLabel()).catch(report);
     renderWidgetSlot();
+  });
+  await win.listen<UpdateInfo>("update-available", ({ payload }) => {
+    updateInfo = payload;
+    if (payload.hasUpdate && payload.latestVersion !== updateConfig.skippedVersion) {
+      updateDismissed = false;
+    }
+    renderUpdateBanner();
+  });
+  await win.listen<UpdateProgress>("update-progress", ({ payload }) => {
+    updateProgress = payload;
+    renderUpdateBanner();
+  });
+  await win.listen<UpdateConfig>("update-config-changed", ({ payload }) => {
+    updateConfig = payload;
+    renderUpdateBanner();
   });
   await win.listen<VocabSnapshot>("vocab-changed", ({ payload }) => {
     vocab = payload;
@@ -838,6 +1154,7 @@ export async function startNote(root: HTMLElement) {
   applyAppearance();
   renderHud(statuses);
   renderWidgetSlot();
+  renderUpdateBanner();
   if (state.warning) message("migration", state.warning);
   if (state.historyWarning) message("history", `变更记录暂不可用。${state.historyWarning}`);
   if (!state.shortcutOk) message("shortcut", `${shortcutLabel(state.shortcut)} 注册失败，请在快捷键设置中更换组合键。`);

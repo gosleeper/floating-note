@@ -9,6 +9,9 @@ import {
   type Appearance,
   type FieldMapping,
   type NoteState,
+  type UpdateConfig,
+  type UpdateInfo,
+  type UpdateProgress,
   type VocabImportPreview,
   type VocabSnapshot,
   type WidgetsConfig,
@@ -40,7 +43,7 @@ export async function startPanel(root: HTMLElement) {
     <header class="panel-head">
       <strong class="brand" lang="en">FloatNote</strong>
       <nav aria-label="便签设置">
-        <button data-tab="style">文字样式</button><button data-tab="hotkey">快捷键</button><button data-tab="history">变更记录</button><button data-tab="vocab">背单词</button><button data-tab="data">数据与迁移</button>
+        <button data-tab="style">文字样式</button><button data-tab="hotkey">快捷键</button><button data-tab="history">变更记录</button><button data-tab="vocab">词库/题库</button><button data-tab="data">数据与迁移</button><button data-tab="update" id="nav-update">更新</button>
       </nav>
     </header>
     <section id="style" class="panel" aria-labelledby="style-title">
@@ -74,13 +77,13 @@ export async function startPanel(root: HTMLElement) {
       <footer><span id="history-status" role="status"></span><button id="copy" disabled>复制记录</button></footer>
     </section>
     <section id="vocab" class="panel" aria-labelledby="vocab-title" hidden>
-      <h1 id="vocab-title">背单词 · 离线 Anki 卡片</h1>
-      <p class="hint">独立运行于浮窗底部扩展区（widgets/vocab），绝不修改 notes.txt 或变更记录。</p>
+      <h1 id="vocab-title">第三区 · 词库与题库</h1>
+      <p class="hint">独立运行于浮窗底部扩展区（widgets/vocab），绝不修改 notes.txt 或变更记录；重启后默认自动隐藏。</p>
       <form id="vocab-settings-form" class="vocab-box">
         <div class="style-grid">
           <label>每日新词上限 <input id="vocab-daily-limit" type="number" min="1" max="200" step="1" required></label>
         </div>
-        <label class="check"><input id="vocab-enabled" type="checkbox">在浮窗显示背单词区</label>
+        <label class="check"><input id="vocab-enabled" type="checkbox">在浮窗显示第三区（雅思词库 / 题库，仅本次运行有效，重启后默认隐藏）</label>
         <label class="check"><input id="vocab-auto-running" type="checkbox">仅在有 Agent 运行时自动弹出（等待任务期间背词）</label>
         <label class="check"><input id="vocab-show-example" type="checkbox">翻面时显示例句</label>
         <label class="check"><input id="vocab-auto-audio" type="checkbox">切换新卡时自动朗读（有 Anki 音频则播放原声）</label>
@@ -147,6 +150,35 @@ export async function startPanel(root: HTMLElement) {
         </section>
         <p class="hint" id="import-status" role="status"></p>
       </section>
+    </section>
+    <section id="update" class="panel" aria-labelledby="update-title" hidden>
+      <h1 id="update-title">检查更新</h1>
+      <div class="update-card">
+        <dl class="directory">
+          <dt>当前版本</dt><dd id="update-current-version"></dd>
+          <dt>安装模式</dt><dd id="update-install-kind"></dd>
+          <dt>最新版本状态</dt><dd id="update-latest-status"></dd>
+          <dt>上次检查</dt><dd id="update-checked-at"></dd>
+        </dl>
+        <div id="update-notes-wrap" class="update-notes-wrap" hidden>
+          <h2 id="update-release-title">更新说明</h2>
+          <pre id="update-notes" class="update-notes"></pre>
+        </div>
+        <div id="update-progress-wrap" class="update-progress-wrap" hidden>
+          <div id="update-progress-text" class="hint"></div>
+          <div class="update-progress-track">
+            <div id="update-progress-bar" class="update-progress-bar"></div>
+          </div>
+        </div>
+        <label class="check"><input id="update-auto-check" type="checkbox">启动后与后台自动检查 GitHub 更新</label>
+        <div class="vocab-btn-row update-actions">
+          <button type="button" id="check-update-btn">立即检查更新</button>
+          <button type="button" id="install-update-btn" class="primary" hidden>立即在线更新</button>
+          <button type="button" id="open-release-btn">打开 GitHub Release</button>
+          <button type="button" id="clear-skipped-btn" hidden></button>
+        </div>
+        <p class="hint" id="update-panel-status" role="status"></p>
+      </div>
     </section>`;
   const font = element<HTMLInputElement>("font-size");
   const width = element<HTMLInputElement>("width");
@@ -290,6 +322,7 @@ export async function startPanel(root: HTMLElement) {
   };
   const reportActionFailure = setupImport(state);
   const { applyWidgets: applyVocabWidgets, applyVocab } = setupVocabPanel(state);
+  const updatePanel = setupUpdatePanel(state);
   const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-tab]"));
   function select(tab: string | null) {
     const selected = tabs.some(button => button.dataset.tab === tab) ? tab : "style";
@@ -309,6 +342,10 @@ export async function startPanel(root: HTMLElement) {
     }),
     win.listen<WidgetsConfig>("widgets-changed", ({ payload }) => applyVocabWidgets(payload)),
     win.listen<VocabSnapshot>("vocab-changed", ({ payload }) => applyVocab(payload)),
+    win.listen<UpdateInfo>("update-checked", ({ payload }) => updatePanel.applyUpdateInfo(payload)),
+    win.listen<UpdateInfo>("update-available", ({ payload }) => updatePanel.applyUpdateInfo(payload)),
+    win.listen<UpdateProgress>("update-progress", ({ payload }) => updatePanel.applyProgress(payload)),
+    win.listen<UpdateConfig>("update-config-changed", ({ payload }) => updatePanel.applyUpdateConfig(payload)),
     win.listen<string>("action-failed", ({ payload }) => reportActionFailure(payload)),
   ]);
   select(currentTab);
@@ -318,7 +355,7 @@ function setupVocabPanel(state: NoteState) {
   let widgets: WidgetsConfig = state.widgets ?? {
     activeWidget: null,
     vocab: {
-      enabled: true,
+      enabled: false,
       collapsed: false,
       autoShowOnAgentRunning: false,
       dailyNewLimit: 20,
@@ -393,7 +430,9 @@ function setupVocabPanel(state: NoteState) {
       title.textContent = isActive ? `${deck.name}（当前）` : deck.name;
       const stats = document.createElement("div");
       stats.className = "hint";
-      stats.textContent = `共 ${deck.totalCards} 词 · 待复习 ${deck.dueCount} · 未学 ${deck.newCount} · 已掌握 ${deck.masteredCount}`;
+      stats.textContent = deck.mode === "browse"
+        ? `共 ${deck.totalCards} 题 · 纯看题模式`
+        : `共 ${deck.totalCards} 词 · 待复习 ${deck.dueCount} · 未学 ${deck.newCount} · 已掌握 ${deck.masteredCount}`;
       info.append(title, stats);
 
       const btns = document.createElement("div");
@@ -487,11 +526,10 @@ function setupVocabPanel(state: NoteState) {
     sel.addEventListener("change", renderPreviewSamples);
   }
 
-  settingsForm.addEventListener("submit", async event => {
-    event.preventDefault();
+  async function persistVocabDisplaySettings(showFeedback = true) {
     const button = settingsForm.querySelector<HTMLButtonElement>('[type="submit"]')!;
     button.disabled = true;
-    settingsStatus.textContent = "";
+    if (showFeedback) settingsStatus.textContent = "";
     try {
       const updated = await invoke<WidgetsConfig>("save_widgets_config", {
         patch: {
@@ -499,6 +537,7 @@ function setupVocabPanel(state: NoteState) {
           vocab: {
             ...widgets.vocab,
             enabled: enabledInput.checked,
+            collapsed: enabledInput.checked ? false : widgets.vocab.collapsed,
             autoShowOnAgentRunning: autoRunningInput.checked,
             showExample: showExampleInput.checked,
             autoPlayAudio: autoAudioInput.checked,
@@ -507,12 +546,21 @@ function setupVocabPanel(state: NoteState) {
         },
       });
       applyWidgets(updated);
-      settingsStatus.textContent = "已保存并应用";
+      settingsStatus.textContent = updated.vocab.enabled ? "已开启第三区（本次运行有效）" : "已隐藏第三区";
     } catch (error) {
       settingsStatus.textContent = `保存失败：${String(error)}`;
     } finally {
       button.disabled = false;
     }
+  }
+
+  enabledInput.addEventListener("change", () => {
+    void persistVocabDisplaySettings(true);
+  });
+
+  settingsForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    await persistVocabDisplaySettings(true);
   });
 
   function setBusy(nextBusy: boolean) {
@@ -683,4 +731,194 @@ function setupImport(state: NoteState) {
     }
   };
   return reportActionFailure;
+}
+
+function formatInstallKind(kind: string) {
+  if (kind === "windows-nsis") return "Windows 安装版（NSIS）";
+  if (kind === "windows-portable") return "Windows 便携版（直接替换可执行文件）";
+  if (kind === "macos-dmg") return "macOS 磁盘映像（DMG）";
+  return "当前平台需手动下载更新";
+}
+
+function setupUpdatePanel(state: NoteState) {
+  const navUpdate = element<HTMLButtonElement>("nav-update");
+  const currentVersionEl = element("update-current-version");
+  const installKindEl = element("update-install-kind");
+  const latestStatusEl = element("update-latest-status");
+  const checkedAtEl = element("update-checked-at");
+  const notesWrap = element("update-notes-wrap");
+  const releaseTitleEl = element("update-release-title");
+  const notesEl = element("update-notes");
+  const progressWrap = element("update-progress-wrap");
+  const progressText = element("update-progress-text");
+  const progressBar = element("update-progress-bar");
+  const autoCheckInput = element<HTMLInputElement>("update-auto-check");
+  const checkBtn = element<HTMLButtonElement>("check-update-btn");
+  const installBtn = element<HTMLButtonElement>("install-update-btn");
+  const openReleaseBtn = element<HTMLButtonElement>("open-release-btn");
+  const clearSkippedBtn = element<HTMLButtonElement>("clear-skipped-btn");
+  const panelStatus = element("update-panel-status");
+
+  let updateConfig: UpdateConfig = state.updateConfig ?? { autoCheck: true, skippedVersion: null };
+  let updateInfo: UpdateInfo | null = state.updateInfo ?? null;
+  let updateProgress: UpdateProgress | null = null;
+  let checking = false;
+  let installing = false;
+
+  function render() {
+    currentVersionEl.textContent = `v${state.appVersion}`;
+    installKindEl.textContent = updateInfo
+      ? formatInstallKind(updateInfo.installKind)
+      : (isMac ? "macOS" : "Windows（检查更新后识别安装模式）");
+
+    if (!updateInfo) {
+      latestStatusEl.textContent = "尚未检查";
+      checkedAtEl.textContent = "—";
+      notesWrap.hidden = true;
+      installBtn.hidden = true;
+    } else {
+      latestStatusEl.textContent = updateInfo.hasUpdate
+        ? `发现新版本 v${updateInfo.latestVersion}${updateInfo.assetName ? `（${updateInfo.assetName}）` : ""}`
+        : `已是最新版本（v${updateInfo.latestVersion}）`;
+      checkedAtEl.textContent = updateInfo.checkedAt
+        ? new Date(updateInfo.checkedAt * 1000).toLocaleString()
+        : "刚刚";
+      const notes = updateInfo.releaseNotes.trim();
+      notesWrap.hidden = !notes;
+      if (notes) {
+        releaseTitleEl.textContent = updateInfo.releaseName || `FloatNote ${updateInfo.tagName}`;
+        notesEl.textContent = notes;
+      }
+      installBtn.hidden = !updateInfo.hasUpdate;
+      installBtn.disabled = checking || installing || !updateInfo.canOnlineUpdate;
+      installBtn.textContent = installing
+        ? "正在在线更新…"
+        : (updateInfo.canOnlineUpdate ? `立即在线更新到 v${updateInfo.latestVersion}` : "当前环境暂不支持自动安装");
+    }
+
+    navUpdate.classList.toggle("has-update", Boolean(updateInfo?.hasUpdate));
+    autoCheckInput.checked = updateConfig.autoCheck;
+    checkBtn.disabled = checking || installing;
+
+    if (updateConfig.skippedVersion) {
+      clearSkippedBtn.hidden = false;
+      clearSkippedBtn.textContent = `恢复提醒 v${updateConfig.skippedVersion}`;
+      clearSkippedBtn.disabled = checking || installing;
+    } else {
+      clearSkippedBtn.hidden = true;
+    }
+
+    if (updateProgress) {
+      progressWrap.hidden = false;
+      progressText.textContent = updateProgress.message;
+      progressBar.classList.toggle("is-indeterminate", updateProgress.percent === null);
+      if (updateProgress.percent !== null) {
+        progressBar.style.width = `${Math.max(4, Math.min(100, updateProgress.percent))}%`;
+      } else {
+        progressBar.style.width = "100%";
+      }
+    } else {
+      progressWrap.hidden = true;
+    }
+  }
+
+  function applyUpdateInfo(next: UpdateInfo) {
+    updateInfo = next;
+    render();
+  }
+
+  function applyUpdateConfig(next: UpdateConfig) {
+    updateConfig = next;
+    render();
+  }
+
+  function applyProgress(next: UpdateProgress) {
+    updateProgress = next;
+    if (next.stage === "error" || next.stage === "completed") {
+      installing = false;
+    }
+    render();
+  }
+
+  autoCheckInput.addEventListener("change", async () => {
+    autoCheckInput.disabled = true;
+    panelStatus.textContent = "";
+    try {
+      updateConfig = await invoke<UpdateConfig>("save_update_config", {
+        autoCheck: autoCheckInput.checked,
+        clearSkipped: false,
+      });
+      panelStatus.textContent = updateConfig.autoCheck ? "已开启自动检查更新" : "已关闭自动检查更新";
+    } catch (error) {
+      autoCheckInput.checked = updateConfig.autoCheck;
+      panelStatus.textContent = `保存失败：${String(error)}`;
+    } finally {
+      autoCheckInput.disabled = false;
+      render();
+    }
+  });
+
+  checkBtn.onclick = async () => {
+    if (checking || installing) return;
+    checking = true;
+    panelStatus.textContent = "正在连接 GitHub 检查最新版本…";
+    render();
+    try {
+      const info = await invoke<UpdateInfo>("check_for_update");
+      updateInfo = info;
+      panelStatus.textContent = info.hasUpdate
+        ? `检测到新版本 v${info.latestVersion}`
+        : `当前 v${info.currentVersion} 已是最新`;
+    } catch (error) {
+      panelStatus.textContent = `检查更新失败：${String(error)}`;
+    } finally {
+      checking = false;
+      render();
+    }
+  };
+
+  installBtn.onclick = async () => {
+    if (checking || installing || !updateInfo?.canOnlineUpdate) return;
+    installing = true;
+    panelStatus.textContent = "";
+    updateProgress = {
+      stage: "downloading",
+      downloaded: 0,
+      total: updateInfo.assetSize,
+      percent: 0,
+      message: "正在准备下载更新…",
+    };
+    render();
+    try {
+      await invoke("install_update");
+    } catch (error) {
+      installing = false;
+      panelStatus.textContent = `在线更新失败：${String(error)}`;
+    } finally {
+      render();
+    }
+  };
+
+  openReleaseBtn.onclick = () => {
+    void invoke("open_release_page", { url: updateInfo?.releaseUrl ?? null }).catch(error => {
+      panelStatus.textContent = `打开页面失败：${String(error)}`;
+    });
+  };
+
+  clearSkippedBtn.onclick = async () => {
+    panelStatus.textContent = "";
+    try {
+      updateConfig = await invoke<UpdateConfig>("save_update_config", {
+        autoCheck: updateConfig.autoCheck,
+        clearSkipped: true,
+      });
+      panelStatus.textContent = "已恢复版本更新提醒";
+      render();
+    } catch (error) {
+      panelStatus.textContent = `操作失败：${String(error)}`;
+    }
+  };
+
+  render();
+  return { applyUpdateInfo, applyUpdateConfig, applyProgress };
 }

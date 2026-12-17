@@ -60,10 +60,13 @@ export interface VocabCardView {
   intervalHints: IntervalHints;
 }
 
+export type DeckMode = "flashcard" | "browse";
+
 export interface VocabDeckSummary {
   id: string;
   name: string;
   sourceFormat: string;
+  mode?: DeckMode;
   totalCards: number;
   dueCount: number;
   newCount: number;
@@ -74,6 +77,8 @@ export interface VocabSnapshot {
   decks: VocabDeckSummary[];
   activeDeckId: string | null;
   activeDeckName: string | null;
+  activeMode?: DeckMode;
+  currentIndex?: number;
   currentCard: VocabCardView | null;
   dueCount: number;
   newRemaining: number;
@@ -100,6 +105,37 @@ export interface VocabImportPreview {
   audioCount: number;
 }
 
+export interface UpdateConfig {
+  autoCheck: boolean;
+  skippedVersion: string | null;
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  tagName: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string | null;
+  assetName: string | null;
+  assetUrl: string | null;
+  assetSize: number | null;
+  assetSha256: string | null;
+  installKind: string;
+  canOnlineUpdate: boolean;
+  checkedAt: number;
+}
+
+export interface UpdateProgress {
+  stage: "downloading" | "verifying" | "installing" | "completed" | "error";
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+  message: string;
+}
+
 export interface NoteState {
   text: string;
   config: Appearance;
@@ -113,6 +149,9 @@ export interface NoteState {
   statusHud: StatusHudConfig;
   widgets: WidgetsConfig;
   vocab: VocabSnapshot;
+  appVersion: string;
+  updateConfig: UpdateConfig;
+  updateInfo: UpdateInfo | null;
 }
 
 export const loadState = () => invoke<NoteState>("load_state");

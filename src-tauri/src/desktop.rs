@@ -3,9 +3,10 @@ use crate::{
     geometry,
     status::{self, AgentStatusView},
     storage::{
-        Config, ImportPreview, ScreenPosition, StatusHudConfig, Store, VocabWidgetConfig,
-        WidgetsConfig, DEFAULT_SHORTCUT,
+        Config, ImportPreview, ScreenPosition, StatusHudConfig, Store, UpdateConfig,
+        VocabWidgetConfig, WidgetsConfig, DEFAULT_SHORTCUT,
     },
+    updater::{self, UpdateInfo, UpdateProgress},
     vocab::{self, VocabSnapshot},
 };
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,8 @@ struct Desktop {
     positions: mpsc::Sender<ScreenPosition>,
     note_lock: Mutex<()>,
     vocab_lock: Mutex<()>,
+    latest_update: Mutex<Option<UpdateInfo>>,
+    updating: AtomicBool,
 }
 
 #[derive(Serialize)]
@@ -78,6 +81,9 @@ struct Snapshot {
     status_hud: StatusHudConfig,
     widgets: WidgetsConfig,
     vocab: VocabSnapshot,
+    app_version: &'static str,
+    update_config: UpdateConfig,
+    update_info: Option<UpdateInfo>,
 }
 
 #[tauri::command]
@@ -85,8 +91,10 @@ fn load_state(state: State<'_, Desktop>) -> Reply<Snapshot> {
     let config = state.config.lock().map_err(message)?.clone();
     let status_hud = config.status_hud.clone();
     let widgets = config.widgets.clone();
+    let update_config = config.update.clone();
     let statuses = status::read_statuses(&state.store.dir, &status_hud, status::now_unix_secs());
     let vocab = vocab::load_snapshot(&state.store.dir, &widgets.vocab, vocab::now_unix_secs());
+    let update_info = state.latest_update.lock().map_err(message)?.clone();
     Ok(Snapshot {
         text: state.store.load_notes()?,
         shortcut: config.shortcut.clone(),
@@ -100,6 +108,9 @@ fn load_state(state: State<'_, Desktop>) -> Reply<Snapshot> {
         status_hud,
         widgets,
         vocab,
+        app_version: updater::CURRENT_VERSION,
+        update_config,
+        update_info,
     })
 }
 
@@ -111,6 +122,41 @@ fn broadcast_vocab(app: &AppHandle, snap: &VocabSnapshot) {
 fn broadcast_widgets(app: &AppHandle, widgets: &WidgetsConfig) {
     let _ = emit(app, NOTE, "widgets-changed", widgets.clone());
     let _ = emit(app, SETTINGS, "widgets-changed", widgets.clone());
+}
+
+fn broadcast_update_config(app: &AppHandle, update: &UpdateConfig) {
+    let _ = emit(app, NOTE, "update-config-changed", update.clone());
+    let _ = emit(app, SETTINGS, "update-config-changed", update.clone());
+}
+
+fn broadcast_update_progress(app: &AppHandle, progress: &UpdateProgress) {
+    let _ = emit(app, NOTE, "update-progress", progress.clone());
+    let _ = emit(app, SETTINGS, "update-progress", progress.clone());
+}
+
+fn store_and_broadcast_update(app: &AppHandle, info: &UpdateInfo, proactive: bool) {
+    let Some(state) = app.try_state::<Desktop>() else {
+        return;
+    };
+    if let Ok(mut slot) = state.latest_update.lock() {
+        *slot = Some(info.clone());
+    }
+    let _ = emit(app, SETTINGS, "update-checked", info.clone());
+    if !info.has_update {
+        return;
+    }
+    if proactive {
+        let skipped = state
+            .config
+            .lock()
+            .ok()
+            .and_then(|cfg| cfg.update.skipped_version.clone());
+        if skipped.as_deref() == Some(info.latest_version.as_str()) {
+            return;
+        }
+    }
+    let _ = emit(app, NOTE, "update-available", info.clone());
+    let _ = emit(app, SETTINGS, "update-available", info.clone());
 }
 
 #[tauri::command]
@@ -248,6 +294,24 @@ fn skip_vocab_card(
 }
 
 #[tauri::command]
+fn step_vocab_card(
+    app: AppHandle,
+    state: State<'_, Desktop>,
+    delta: i32,
+) -> Reply<VocabSnapshot> {
+    let _vocab = state.vocab_lock.lock().map_err(message)?;
+    let vocab_cfg = state.config.lock().map_err(message)?.widgets.vocab.clone();
+    let snap = vocab::step_card(
+        &state.store.dir,
+        delta,
+        &vocab_cfg,
+        vocab::now_unix_secs(),
+    )?;
+    broadcast_vocab(&app, &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
 fn study_more_vocab(
     app: AppHandle,
     state: State<'_, Desktop>,
@@ -275,9 +339,9 @@ fn select_vocab_deck(
     let (widgets, vocab_cfg) = {
         let mut cfg = state.config.lock().map_err(message)?;
         let mut updated = cfg.clone();
-        updated.widgets.active_widget = Some("vocab".into());
-        updated.widgets.vocab.enabled = true;
-        updated.widgets.vocab.collapsed = false;
+        if updated.widgets.active_widget.is_none() {
+            updated.widgets.active_widget = Some("vocab".into());
+        }
         state.store.save_config(&updated)?;
         *cfg = updated.clone();
         (updated.widgets.clone(), updated.widgets.vocab)
@@ -366,6 +430,185 @@ fn read_vocab_audio(
     card_id: String,
 ) -> Reply<Option<String>> {
     vocab::read_audio_data_url(&state.store.dir, &deck_id, &card_id)
+}
+
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> Reply<UpdateInfo> {
+    let info = updater::check_for_update().await?;
+    store_and_broadcast_update(&app, &info, false);
+    Ok(info)
+}
+
+struct UpdatingGuard<'a>(&'a AtomicBool);
+
+impl Drop for UpdatingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Reply<()> {
+    let state = app.state::<Desktop>();
+    if state
+        .updating
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("正在更新中，请稍候…".into());
+    }
+    let _guard = UpdatingGuard(&state.updating);
+
+    let cached = state.latest_update.lock().map_err(message)?.clone();
+    let info = match cached {
+        Some(existing) if existing.has_update && existing.asset_url.is_some() => existing,
+        _ => {
+            let fresh = updater::check_for_update().await?;
+            store_and_broadcast_update(&app, &fresh, false);
+            fresh
+        }
+    };
+    if !info.has_update {
+        return Err("当前已经是最新版本".into());
+    }
+    if !info.can_online_update {
+        return Err("当前安装方式不支持在线更新，请前往 GitHub Release 下载最新版本。".into());
+    }
+
+    let app_for_progress = app.clone();
+    let downloaded = match updater::download_update_asset(&info, move |progress| {
+        broadcast_update_progress(&app_for_progress, &progress);
+    })
+    .await
+    {
+        Ok(path) => path,
+        Err(err) => {
+            broadcast_update_progress(
+                &app,
+                &UpdateProgress {
+                    stage: "error".into(),
+                    downloaded: 0,
+                    total: info.asset_size,
+                    percent: None,
+                    message: err.clone(),
+                },
+            );
+            return Err(err);
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        broadcast_update_progress(
+            &app,
+            &UpdateProgress {
+                stage: "installing".into(),
+                downloaded: info.asset_size.unwrap_or(0),
+                total: info.asset_size,
+                percent: Some(100),
+                message: "下载完成，正在准备替换更新…".into(),
+            },
+        );
+        if let Err(err) = updater::spawn_windows_update(&downloaded, &info.install_kind) {
+            broadcast_update_progress(
+                &app,
+                &UpdateProgress {
+                    stage: "error".into(),
+                    downloaded: 0,
+                    total: info.asset_size,
+                    percent: None,
+                    message: err.clone(),
+                },
+            );
+            return Err(err);
+        }
+        request_action(&app, Action::Exit)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(err) = updater::open_macos_dmg(&downloaded) {
+            broadcast_update_progress(
+                &app,
+                &UpdateProgress {
+                    stage: "error".into(),
+                    downloaded: 0,
+                    total: info.asset_size,
+                    percent: None,
+                    message: err.clone(),
+                },
+            );
+            return Err(err);
+        }
+        broadcast_update_progress(
+            &app,
+            &UpdateProgress {
+                stage: "completed".into(),
+                downloaded: info.asset_size.unwrap_or(0),
+                total: info.asset_size,
+                percent: Some(100),
+                message: "已打开更新映像，请将 FloatNote 拖入“应用程序”完成替换。".into(),
+            },
+        );
+        Ok(())
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = downloaded;
+        Err("当前平台暂不支持自动替换，请使用 GitHub Release 页面手动更新。".into())
+    }
+}
+
+#[tauri::command]
+fn skip_update_version(
+    app: AppHandle,
+    state: State<'_, Desktop>,
+    version: String,
+) -> Reply<UpdateConfig> {
+    let trimmed = version.trim();
+    let updated = {
+        let mut current = state.config.lock().map_err(message)?;
+        let mut next = current.clone();
+        next.update.skipped_version = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        state.store.save_config(&next)?;
+        *current = next.clone();
+        next.update
+    };
+    broadcast_update_config(&app, &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn save_update_config(
+    app: AppHandle,
+    state: State<'_, Desktop>,
+    auto_check: bool,
+    clear_skipped: Option<bool>,
+) -> Reply<UpdateConfig> {
+    let updated = {
+        let mut current = state.config.lock().map_err(message)?;
+        let mut next = current.clone();
+        next.update.auto_check = auto_check;
+        if clear_skipped.unwrap_or(false) {
+            next.update.skipped_version = None;
+        }
+        state.store.save_config(&next)?;
+        *current = next.clone();
+        next.update
+    };
+    broadcast_update_config(&app, &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+fn open_release_page(url: Option<String>) -> Reply<()> {
+    updater::open_release_page(url.as_deref())
 }
 
 #[tauri::command]
@@ -757,7 +1000,10 @@ fn restart_app(app: AppHandle) -> Reply<()> {
 
 #[tauri::command]
 async fn open_panel(app: AppHandle, tab: String) -> Reply<()> {
-    if !matches!(tab.as_str(), "style" | "hotkey" | "history" | "vocab" | "data") {
+    if !matches!(
+        tab.as_str(),
+        "style" | "hotkey" | "history" | "vocab" | "data" | "update"
+    ) {
         return Err("无效设置页".into());
     }
     if let Some(window) = app.get_webview_window(SETTINGS) {
@@ -787,8 +1033,9 @@ fn install_tray(app: &AppHandle) -> tauri::Result<()> {
         .text("tray-style", "外观设置…")
         .text("tray-hotkey", "快捷键设置…")
         .text("tray-history", "查看变更记录…")
-        .text("tray-vocab", "背单词与词库…")
+        .text("tray-vocab", "词库与题库…")
         .text("tray-data", "数据与导入…")
+        .text("tray-update", "检查更新…")
         .separator()
         .text("tray-restart", "重新启动")
         .text("tray-quit", "退出 FloatNote")
@@ -875,6 +1122,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         positions,
         note_lock: Mutex::new(()),
         vocab_lock: Mutex::new(()),
+        latest_update: Mutex::new(None),
+        updating: AtomicBool::new(false),
     });
     if let Some(key) = shortcut {
         if app.global_shortcut().register(key).is_ok() {
@@ -935,6 +1184,62 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+
+    if !std::env::args_os().any(|arg| arg == "--smoke-test") {
+        let update_handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                let Some(state) = update_handle.try_state::<Desktop>() else {
+                    return;
+                };
+                if state.exiting.load(Ordering::Acquire) {
+                    return;
+                }
+                if state.ready.load(Ordering::Acquire) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+
+            tokio::time::sleep(Duration::from_secs(updater::AUTO_CHECK_INITIAL_DELAY_SECS)).await;
+
+            loop {
+                let (exiting, auto_check) = match update_handle.try_state::<Desktop>() {
+                    Some(state) => {
+                        let exiting = state.exiting.load(Ordering::Acquire);
+                        let auto_check = state
+                            .config
+                            .lock()
+                            .map(|cfg| cfg.update.auto_check)
+                            .unwrap_or(true);
+                        (exiting, auto_check)
+                    }
+                    None => return,
+                };
+                if exiting {
+                    return;
+                }
+                if auto_check {
+                    if let Ok(info) = updater::check_for_update().await {
+                        store_and_broadcast_update(&update_handle, &info, true);
+                    }
+                }
+
+                let mut remaining = updater::AUTO_CHECK_INTERVAL_SECS;
+                while remaining > 0 {
+                    let step = remaining.min(5);
+                    tokio::time::sleep(Duration::from_secs(step)).await;
+                    remaining -= step;
+                    let Some(state) = update_handle.try_state::<Desktop>() else {
+                        return;
+                    };
+                    if state.exiting.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+            }
+        });
+    }
 
     install_tray(app.handle())?;
     Ok(())
@@ -1003,11 +1308,17 @@ pub fn run() {
             import_sample_vocab,
             review_vocab_card,
             skip_vocab_card,
+            step_vocab_card,
             study_more_vocab,
             select_vocab_deck,
             delete_vocab_deck,
             save_widgets_config,
             read_vocab_audio,
+            check_for_update,
+            install_update,
+            skip_update_version,
+            save_update_config,
+            open_release_page,
             save_note,
             save_config,
             set_shortcut,

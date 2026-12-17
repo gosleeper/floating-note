@@ -67,7 +67,7 @@ fn default_daily_new_limit() -> u32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VocabWidgetConfig {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub collapsed: bool,
@@ -84,7 +84,7 @@ pub struct VocabWidgetConfig {
 impl Default for VocabWidgetConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             collapsed: false,
             auto_show_on_agent_running: false,
             daily_new_limit: 20,
@@ -104,6 +104,24 @@ pub struct WidgetsConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateConfig {
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            skipped_version: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub x: Option<i32>,
     pub y: Option<i32>,
@@ -119,6 +137,8 @@ pub struct Config {
     pub status_hud: StatusHudConfig,
     #[serde(default)]
     pub widgets: WidgetsConfig,
+    #[serde(default)]
+    pub update: UpdateConfig,
 }
 
 impl Default for Config {
@@ -135,6 +155,7 @@ impl Default for Config {
             shortcut: DEFAULT_SHORTCUT.into(),
             status_hud: StatusHudConfig::default(),
             widgets: WidgetsConfig::default(),
+            update: UpdateConfig::default(),
         }
     }
 }
@@ -181,7 +202,18 @@ impl Config {
         if let Some(widgets) = raw.get("widgets") {
             if let Ok(mut parsed) = serde_json::from_value::<WidgetsConfig>(widgets.clone()) {
                 parsed.vocab.daily_new_limit = parsed.vocab.daily_new_limit.clamp(1, 200);
+                // The third section always starts hidden on launch/restart until opened in Settings.
+                parsed.vocab.enabled = false;
                 cfg.widgets = parsed;
+            }
+        }
+        if let Some(update) = raw.get("update") {
+            if let Ok(mut parsed) = serde_json::from_value::<UpdateConfig>(update.clone()) {
+                parsed.skipped_version = parsed
+                    .skipped_version
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
+                cfg.update = parsed;
             }
         }
         let mut warning = None;
@@ -492,7 +524,10 @@ impl Store {
     }
 
     pub fn save_config(&self, cfg: &Config) -> Result<(), String> {
-        let json = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
+        let mut persisted = cfg.clone();
+        // Keep the third section hidden across restarts even if opened in the current session.
+        persisted.widgets.vocab.enabled = false;
+        let json = serde_json::to_vec_pretty(&persisted).map_err(|e| e.to_string())?;
         atomic_write(&self.dir.join("config.json"), &json)
     }
 
@@ -1176,5 +1211,53 @@ mod tests {
         assert_eq!(store.load_config().unwrap().shortcut, DEFAULT_SHORTCUT);
         assert_eq!(store.load_config().unwrap().width, 520);
         assert!(store.startup_warning.as_deref().unwrap().contains("快捷键"));
+    }
+
+    #[test]
+    fn third_section_defaults_hidden_and_stays_hidden_on_reload() {
+        assert!(!VocabWidgetConfig::default().enabled);
+
+        let (_tmp, store) = fixture();
+        fs::write(
+            store.dir.join("config.json"),
+            br#"{"widgets":{"activeWidget":"vocab","vocab":{"enabled":true,"dailyNewLimit":30}}}"#,
+        )
+        .unwrap();
+        let loaded = store.load_config().unwrap();
+        assert!(!loaded.widgets.vocab.enabled);
+        assert_eq!(loaded.widgets.vocab.daily_new_limit, 30);
+
+        let mut runtime_open = loaded;
+        runtime_open.widgets.vocab.enabled = true;
+        store.save_config(&runtime_open).unwrap();
+
+        let reloaded = store.load_config().unwrap();
+        assert!(!reloaded.widgets.vocab.enabled);
+    }
+
+    #[test]
+    fn update_config_defaults_and_roundtrip_persistence() {
+        let (_tmp, store) = fixture();
+        let default_cfg = store.load_config().unwrap();
+        assert!(default_cfg.update.auto_check);
+        assert_eq!(default_cfg.update.skipped_version, None);
+
+        fs::write(
+            store.dir.join("config.json"),
+            br#"{"update":{"autoCheck":false,"skippedVersion":"   "}}"#,
+        )
+        .unwrap();
+        let sanitized = store.load_config().unwrap();
+        assert!(!sanitized.update.auto_check);
+        assert_eq!(sanitized.update.skipped_version, None);
+
+        let mut updated = sanitized;
+        updated.update.auto_check = false;
+        updated.update.skipped_version = Some("0.5.0".into());
+        store.save_config(&updated).unwrap();
+
+        let reloaded = store.load_config().unwrap();
+        assert!(!reloaded.update.auto_check);
+        assert_eq!(reloaded.update.skipped_version.as_deref(), Some("0.5.0"));
     }
 }
