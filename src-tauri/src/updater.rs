@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -9,7 +10,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const RELEASES_LATEST_API: &str =
     "https://api.github.com/repos/gosleeper/floating-note/releases/latest";
+pub const RELEASES_LATEST_WEB: &str =
+    "https://github.com/gosleeper/floating-note/releases/latest";
+pub const RELEASES_EXPANDED_ASSETS_BASE: &str =
+    "https://github.com/gosleeper/floating-note/releases/expanded_assets";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/gosleeper/floating-note/releases";
+pub const DOWNLOAD_HREF_PREFIX: &str = "/gosleeper/floating-note/releases/download/";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const AUTO_CHECK_INITIAL_DELAY_SECS: u64 = 8;
 pub const AUTO_CHECK_INTERVAL_SECS: u64 = 4 * 60 * 60;
@@ -69,6 +75,11 @@ struct GitHubRelease {
     prerelease: bool,
     #[serde(default)]
     assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubWebLatestRelease {
+    tag_name: String,
 }
 
 pub fn now_unix_secs() -> i64 {
@@ -185,6 +196,132 @@ pub fn select_release_asset<'a>(
     }
 }
 
+fn is_valid_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.contains('/')
+        && !tag.contains('\\')
+        && !tag.contains("..")
+        && !tag.chars().any(char::is_whitespace)
+}
+
+fn extract_download_href(block: &str) -> Option<&str> {
+    let mut rest = block;
+    while let Some(pos) = rest.find(DOWNLOAD_HREF_PREFIX) {
+        let before = &rest[..pos];
+        let quote = if before.ends_with("href=\"") {
+            Some('"')
+        } else if before.ends_with("href='") {
+            Some('\'')
+        } else {
+            None
+        };
+        let candidate = &rest[pos..];
+        if let Some(q) = quote {
+            if let Some(end) = candidate.find(q) {
+                return Some(&candidate[..end]);
+            }
+        }
+        rest = &rest[pos + DOWNLOAD_HREF_PREFIX.len()..];
+    }
+    None
+}
+
+fn extract_sha256_digest_from_block(block: &str) -> Option<String> {
+    let lower = block.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find("sha256:") {
+        let after = &rest[pos + "sha256:".len()..];
+        let bytes = after.as_bytes();
+        if bytes.len() >= 64
+            && bytes[..64].iter().all(|b| b.is_ascii_hexdigit())
+            && !bytes.get(64).is_some_and(|b| b.is_ascii_hexdigit())
+        {
+            return Some(format!("sha256:{}", &after[..64]));
+        }
+        rest = after;
+    }
+    None
+}
+
+pub fn parse_expanded_assets_html(html: &str) -> Vec<GitHubAsset> {
+    let mut assets = Vec::new();
+    let mut seen_names = HashSet::new();
+
+    for chunk in html.split("<li").skip(1) {
+        let block = chunk.split("</li>").next().unwrap_or(chunk);
+        let Some(raw_href) = extract_download_href(block) else {
+            continue;
+        };
+        let clean_href = raw_href.split(['?', '#']).next().unwrap_or("");
+        let Some(name) = clean_href
+            .rsplit('/')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen_names.insert(name.to_string()) {
+            continue;
+        }
+        let digest = extract_sha256_digest_from_block(block);
+        assets.push(GitHubAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://github.com{clean_href}"),
+            size: 0,
+            digest,
+        });
+    }
+
+    assets
+}
+
+fn build_update_info(
+    tag_name: String,
+    release_name: String,
+    release_notes: String,
+    release_url: String,
+    published_at: Option<String>,
+    assets: &[GitHubAsset],
+) -> UpdateInfo {
+    let latest_version = normalize_version_label(&tag_name);
+    let has_update = is_newer_version(CURRENT_VERSION, &tag_name);
+    let exe_path = env::current_exe().unwrap_or_default();
+    let install_kind = detect_install_kind(&exe_path).to_string();
+    let asset = select_release_asset(assets, &install_kind, env::consts::ARCH);
+    let asset_url = asset
+        .map(|a| a.browser_download_url.clone())
+        .filter(|u| is_allowed_download_url(u));
+    let asset_sha256 = asset.and_then(|a| parse_sha256_digest(a.digest.as_deref()));
+    let can_online_update = has_update && asset_url.is_some() && install_kind != "unsupported";
+
+    UpdateInfo {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version: if latest_version.is_empty() {
+            tag_name.clone()
+        } else {
+            latest_version
+        },
+        tag_name,
+        has_update,
+        release_name,
+        release_notes,
+        release_url: if release_url.starts_with(RELEASES_PAGE_URL) {
+            release_url
+        } else {
+            RELEASES_PAGE_URL.to_string()
+        },
+        published_at,
+        asset_name: asset.map(|a| a.name.clone()),
+        asset_url,
+        asset_size: asset.map(|a| a.size).filter(|&s| s > 0),
+        asset_sha256,
+        install_kind,
+        can_online_update,
+        checked_at: now_unix_secs(),
+    }
+}
+
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
@@ -192,8 +329,7 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("初始化网络客户端失败：{e}"))
 }
 
-pub async fn check_for_update() -> Result<UpdateInfo, String> {
-    let client = build_http_client(15)?;
+async fn check_for_update_via_api(client: &reqwest::Client) -> Result<UpdateInfo, String> {
     let response = client
         .get(RELEASES_LATEST_API)
         .header("User-Agent", format!("FloatNote/{CURRENT_VERSION}"))
@@ -221,42 +357,92 @@ pub async fn check_for_update() -> Result<UpdateInfo, String> {
         return Err("最新 Release 为草稿或预发布版本，暂不自动推送".into());
     }
 
-    let latest_version = normalize_version_label(&release.tag_name);
-    let has_update = is_newer_version(CURRENT_VERSION, &release.tag_name);
-    let exe_path = env::current_exe().unwrap_or_default();
-    let install_kind = detect_install_kind(&exe_path).to_string();
-    let asset = select_release_asset(&release.assets, &install_kind, env::consts::ARCH);
-    let asset_url = asset
-        .map(|a| a.browser_download_url.clone())
-        .filter(|u| is_allowed_download_url(u));
-    let asset_sha256 = asset.and_then(|a| parse_sha256_digest(a.digest.as_deref()));
-    let can_online_update = has_update && asset_url.is_some() && install_kind != "unsupported";
+    Ok(build_update_info(
+        release.tag_name,
+        release.name.unwrap_or_default(),
+        release.body.unwrap_or_default(),
+        release.html_url,
+        release.published_at,
+        &release.assets,
+    ))
+}
 
-    Ok(UpdateInfo {
-        current_version: CURRENT_VERSION.to_string(),
-        latest_version: if latest_version.is_empty() {
-            release.tag_name.clone()
-        } else {
-            latest_version
+async fn check_for_update_via_web(client: &reqwest::Client) -> Result<UpdateInfo, String> {
+    let response = client
+        .get(RELEASES_LATEST_WEB)
+        .header("User-Agent", format!("FloatNote/{CURRENT_VERSION}"))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("连接 GitHub 网页失败：{e}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "无法获取最新版本信息（HTTP {}）",
+            response.status()
+        ));
+    }
+
+    let latest = response
+        .json::<GitHubWebLatestRelease>()
+        .await
+        .map_err(|e| format!("解析网页更新信息失败：{e}"))?;
+
+    if !is_valid_release_tag(&latest.tag_name) {
+        return Err("网页通道返回了无效的版本标签".into());
+    }
+
+    let tag_name = latest.tag_name;
+    let has_update = is_newer_version(CURRENT_VERSION, &tag_name);
+    let assets = if has_update {
+        let assets_url = format!("{RELEASES_EXPANDED_ASSETS_BASE}/{tag_name}");
+        let assets_response = client
+            .get(&assets_url)
+            .header("User-Agent", format!("FloatNote/{CURRENT_VERSION}"))
+            .send()
+            .await
+            .map_err(|e| format!("获取发布资产列表失败：{e}"))?;
+
+        if !assets_response.status().is_success() {
+            return Err(format!(
+                "无法获取发布资产列表（HTTP {}）",
+                assets_response.status()
+            ));
+        }
+
+        let html = assets_response
+            .text()
+            .await
+            .map_err(|e| format!("读取发布资产列表失败：{e}"))?;
+        parse_expanded_assets_html(&html)
+    } else {
+        Vec::new()
+    };
+
+    let release_name = format!("FloatNote {tag_name}");
+    let release_url = format!("{RELEASES_PAGE_URL}/tag/{tag_name}");
+
+    Ok(build_update_info(
+        tag_name,
+        release_name,
+        String::new(),
+        release_url,
+        None,
+        &assets,
+    ))
+}
+
+pub async fn check_for_update() -> Result<UpdateInfo, String> {
+    let client = build_http_client(15)?;
+    match check_for_update_via_api(&client).await {
+        Ok(info) => Ok(info),
+        Err(api_err) => match check_for_update_via_web(&client).await {
+            Ok(info) => Ok(info),
+            Err(web_err) => Err(format!(
+                "检查更新失败（API：{api_err}；网页降级：{web_err}）"
+            )),
         },
-        tag_name: release.tag_name,
-        has_update,
-        release_name: release.name.unwrap_or_default(),
-        release_notes: release.body.unwrap_or_default(),
-        release_url: if release.html_url.starts_with(RELEASES_PAGE_URL) {
-            release.html_url
-        } else {
-            RELEASES_PAGE_URL.to_string()
-        },
-        published_at: release.published_at,
-        asset_name: asset.map(|a| a.name.clone()),
-        asset_url,
-        asset_size: asset.map(|a| a.size),
-        asset_sha256,
-        install_kind,
-        can_online_update,
-        checked_at: now_unix_secs(),
-    })
+    }
 }
 
 fn sanitize_asset_filename(name: &str) -> String {
@@ -645,5 +831,140 @@ mod tests {
         ));
         assert!(!is_allowed_download_url("https://evil.example.com/payload.exe"));
         assert!(!is_allowed_download_url("http://github.com/gosleeper/floating-note/test.exe"));
+    }
+
+    #[test]
+    fn parses_expanded_assets_html_and_builds_web_update_info() {
+        let dmg_sha = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef";
+        let portable_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let setup_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let html = format!(
+            r#"
+            <div class="Box">
+              <a href="/gosleeper/floating-note/releases/download/v0.5.0/ignored-outside-li.exe">ignored</a>
+              <ul>
+                <li class="Box-row">
+                  <a href="/gosleeper/floating-note/releases/download/v0.5.0/FloatNote_0.5.0_aarch64.dmg" rel="nofollow">
+                    FloatNote_0.5.0_aarch64.dmg
+                  </a>
+                  <span>sha256:01234567…</span>
+                  <clipboard-copy value="sha256:{dmg_sha}"></clipboard-copy>
+                </li>
+                <li class="Box-row">
+                  <a href="/gosleeper/floating-note/releases/download/v0.5.0/FloatNote_0.5.0_x64-portable.exe?download=1">
+                    FloatNote_0.5.0_x64-portable.exe
+                  </a>
+                  <span>sha256:{portable_sha}</span>
+                </li>
+                <li class="Box-row">
+                  <a href="/gosleeper/floating-note/releases/download/v0.5.0/FloatNote_0.5.0_x64-setup.exe">
+                    FloatNote_0.5.0_x64-setup.exe
+                  </a>
+                  <span>sha256:{setup_sha}</span>
+                </li>
+                <li class="Box-row">
+                  <a href="/gosleeper/floating-note/releases/download/v0.5.0/FloatNote_0.5.0_x64-setup.exe">
+                    duplicate should be skipped
+                  </a>
+                  <span>sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc</span>
+                </li>
+                <li class="Box-row">
+                  <a href="/gosleeper/floating-note/releases/download/v0.5.0/FloatNote_0.5.0_x64.dmg">
+                    FloatNote_0.5.0_x64.dmg
+                  </a>
+                  <span>no digest here</span>
+                </li>
+                <li class="Box-row">
+                  <a href="/gosleeper/floating-note/releases/download/v0.5.0/">empty</a>
+                </li>
+                <li class="Box-row">
+                  <a href="/gosleeper/floating-note/archive/refs/tags/v0.5.0.zip">Source code (zip)</a>
+                </li>
+              </ul>
+            </div>
+            "#
+        );
+
+        let assets = parse_expanded_assets_html(&html);
+        assert_eq!(assets.len(), 4);
+
+        assert_eq!(assets[0].name, "FloatNote_0.5.0_aarch64.dmg");
+        assert_eq!(
+            assets[0].browser_download_url,
+            "https://github.com/gosleeper/floating-note/releases/download/v0.5.0/FloatNote_0.5.0_aarch64.dmg"
+        );
+        assert_eq!(assets[0].size, 0);
+        assert_eq!(
+            assets[0].digest.as_deref(),
+            Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+
+        assert_eq!(assets[1].name, "FloatNote_0.5.0_x64-portable.exe");
+        assert_eq!(
+            assets[1].browser_download_url,
+            "https://github.com/gosleeper/floating-note/releases/download/v0.5.0/FloatNote_0.5.0_x64-portable.exe"
+        );
+        assert_eq!(assets[1].size, 0);
+        assert_eq!(
+            assets[1].digest.as_deref(),
+            Some("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        assert_eq!(assets[2].name, "FloatNote_0.5.0_x64-setup.exe");
+        assert_eq!(
+            assets[2].browser_download_url,
+            "https://github.com/gosleeper/floating-note/releases/download/v0.5.0/FloatNote_0.5.0_x64-setup.exe"
+        );
+        assert_eq!(assets[2].size, 0);
+        assert_eq!(
+            assets[2].digest.as_deref(),
+            Some("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+
+        assert_eq!(assets[3].name, "FloatNote_0.5.0_x64.dmg");
+        assert_eq!(
+            assets[3].browser_download_url,
+            "https://github.com/gosleeper/floating-note/releases/download/v0.5.0/FloatNote_0.5.0_x64.dmg"
+        );
+        assert_eq!(assets[3].size, 0);
+        assert_eq!(assets[3].digest, None);
+
+        for asset in &assets {
+            assert!(is_allowed_download_url(&asset.browser_download_url));
+        }
+        assert_eq!(
+            select_release_asset(&assets, "windows-nsis", "x86_64").map(|a| a.name.as_str()),
+            Some("FloatNote_0.5.0_x64-setup.exe")
+        );
+        assert_eq!(
+            select_release_asset(&assets, "windows-portable", "x86_64").map(|a| a.name.as_str()),
+            Some("FloatNote_0.5.0_x64-portable.exe")
+        );
+        assert_eq!(
+            select_release_asset(&assets, "macos-dmg", "aarch64").map(|a| a.name.as_str()),
+            Some("FloatNote_0.5.0_aarch64.dmg")
+        );
+
+        let web_info = build_update_info(
+            "v9.9.9".into(),
+            "FloatNote v9.9.9".into(),
+            String::new(),
+            format!("{RELEASES_PAGE_URL}/tag/v9.9.9"),
+            None,
+            &assets,
+        );
+        assert!(web_info.has_update);
+        assert_eq!(web_info.asset_size, None);
+        assert_eq!(web_info.release_name, "FloatNote v9.9.9");
+        assert_eq!(web_info.release_notes, "");
+        assert_eq!(web_info.release_url, format!("{RELEASES_PAGE_URL}/tag/v9.9.9"));
+
+        assert!(is_valid_release_tag("v0.5.0"));
+        assert!(!is_valid_release_tag(""));
+        assert!(!is_valid_release_tag("v0.5.0/extra"));
+        assert!(!is_valid_release_tag("v0.5.0\\extra"));
+        assert!(!is_valid_release_tag(".."));
+        assert!(!is_valid_release_tag("v0.5.0 beta"));
     }
 }
