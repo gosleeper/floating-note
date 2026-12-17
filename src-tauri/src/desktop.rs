@@ -1,5 +1,6 @@
 use crate::{
     anki::{self, FieldMapping, VocabImportPreview},
+    attachments::{self, AttachmentStats, CleanupResult, SavedAttachment},
     geometry,
     status::{self, AgentStatusView},
     storage::{
@@ -30,6 +31,7 @@ use tokio::sync::oneshot;
 
 const NOTE: &str = "main";
 const SETTINGS: &str = "settings";
+const VIEWER: &str = "image-viewer";
 
 type Reply<T> = Result<T, String>;
 
@@ -609,6 +611,135 @@ fn save_update_config(
 #[tauri::command]
 fn open_release_page(url: Option<String>) -> Reply<()> {
     updater::open_release_page(url.as_deref())
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ViewerImagePayload {
+    rel_path: String,
+    title: String,
+}
+
+fn encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[tauri::command]
+async fn save_pasted_image(app: AppHandle, bytes: Vec<u8>) -> Reply<SavedAttachment> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = app.state::<Desktop>().store.dir.clone();
+        attachments::save_image_bytes(&dir, &bytes)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn pick_and_save_image(window: WebviewWindow, app: AppHandle) -> Reply<Option<SavedAttachment>> {
+    let (send, receive) = oneshot::channel();
+    window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_title("选择要插入便签的图片")
+        .add_filter("图片文件", &["png", "jpg", "jpeg", "webp", "gif"])
+        .set_parent(&window)
+        .pick_file(move |file| {
+            let _ = send.send(file);
+        });
+    let Some(file) = receive.await.map_err(message)? else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(message)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = app.state::<Desktop>().store.dir.clone();
+        attachments::save_image_file(&dir, &path).map(Some)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn read_note_image(app: AppHandle, rel_path: String) -> Reply<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = app.state::<Desktop>().store.dir.clone();
+        attachments::read_image_data_url(&dir, &rel_path)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+fn open_note_image_external(state: State<'_, Desktop>, rel_path: String) -> Reply<()> {
+    attachments::open_image_external(&state.store.dir, &rel_path)
+}
+
+#[tauri::command]
+async fn open_image_viewer(
+    app: AppHandle,
+    rel_path: String,
+    title: Option<String>,
+) -> Reply<()> {
+    attachments::validate_rel_path(&rel_path)?;
+    let title = title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "图片预览".into());
+    if let Some(window) = app.get_webview_window(VIEWER) {
+        window.unminimize().map_err(message)?;
+        window.show().map_err(message)?;
+        window.set_focus().map_err(message)?;
+        return emit(&app, VIEWER, "viewer-image", ViewerImagePayload { rel_path, title });
+    }
+    let query = format!(
+        "index.html?view=image&path={}&title={}",
+        encode_query_component(&rel_path),
+        encode_query_component(&title)
+    );
+    WebviewWindowBuilder::new(&app, VIEWER, WebviewUrl::App(query.into()))
+        .title(format!("FloatNote · {title}"))
+        .inner_size(780., 560.)
+        .min_inner_size(320., 240.)
+        .always_on_top(true)
+        .center()
+        .build()
+        .map_err(message)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn inspect_attachments(app: AppHandle) -> Reply<AttachmentStats> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let notes = state.store.load_notes()?;
+        attachments::inspect_attachments(&state.store.dir, &notes)
+    })
+    .await
+    .map_err(message)?
+}
+
+#[tauri::command]
+async fn cleanup_unused_attachments(app: AppHandle) -> Reply<CleanupResult> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Desktop>();
+        let _note = state.note_lock.lock().map_err(message)?;
+        let notes = state.store.load_notes()?;
+        attachments::cleanup_unused_attachments(
+            &state.store.dir,
+            &notes,
+            attachments::CLEANUP_GRACE_SECS,
+        )
+    })
+    .await
+    .map_err(message)?
 }
 
 #[tauri::command]
@@ -1319,6 +1450,13 @@ pub fn run() {
             skip_update_version,
             save_update_config,
             open_release_page,
+            save_pasted_image,
+            pick_and_save_image,
+            read_note_image,
+            open_note_image_external,
+            open_image_viewer,
+            inspect_attachments,
+            cleanup_unused_attachments,
             save_note,
             save_config,
             set_shortcut,

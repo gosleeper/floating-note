@@ -313,6 +313,7 @@ pub struct ImportPreview {
     has_notes: bool,
     has_config: bool,
     has_history: bool,
+    has_attachments: bool,
     has_existing_data: bool,
 }
 
@@ -423,9 +424,15 @@ impl Store {
             has_config: checked_entry(&source.join("config.json"), false)?,
             has_history: checked_entry(&source.join("notes-history"), true)?
                 && checked_entry(&source.join("notes-history/.git"), true)?,
+            has_attachments: checked_entry(&source.join("attachments"), true)?,
             has_existing_data: self.root.join(PROFILE_POINTER).exists()
                 || self.dir.join("notes-history/.git").exists()
                 || self.dir.join("config.json").exists()
+                || self
+                    .dir
+                    .join("attachments")
+                    .read_dir()
+                    .is_ok_and(|mut it| it.next().is_some())
                 || (self.dir.join("notes.txt").exists() && self.load_notes()? != DEFAULT_TEXT),
         })
     }
@@ -435,7 +442,11 @@ impl Store {
         if preview.has_existing_data && !allow_conflict {
             return Err("已有便签数据，请重新预览并确认保留原数据后导入。".into());
         }
-        if !preview.has_notes && !preview.has_config && !preview.has_history {
+        if !preview.has_notes
+            && !preview.has_config
+            && !preview.has_history
+            && !preview.has_attachments
+        {
             return Err("所选目录中没有旧版便签数据。".into());
         }
         let source = Path::new(&preview.source_dir);
@@ -483,6 +494,12 @@ impl Store {
                     copy_entry(&history.join("notes.txt"), &staged.path().join("notes.txt"))?;
                 }
             }
+        }
+        if preview.has_attachments {
+            copy_entry(
+                &source.join("attachments"),
+                &staged.path().join("attachments"),
+            )?;
         }
         let directory = staged.path().to_owned();
         let name = directory
@@ -1259,5 +1276,24 @@ mod tests {
         let reloaded = store.load_config().unwrap();
         assert!(!reloaded.update.auto_check);
         assert_eq!(reloaded.update.skipped_version.as_deref(), Some("0.5.0"));
+    }
+
+    #[test]
+    fn import_detects_and_copies_attachments_directory() {
+        let tmp = tempdir().unwrap();
+        let store = Store::open(tmp.path().join("target"), None, None).unwrap();
+        let legacy = tmp.path().join("legacy");
+        fs::create_dir_all(legacy.join("attachments")).unwrap();
+        fs::write(legacy.join("notes.txt"), "含图笔记\n![截图](attachments/0123456789abcdef.png)").unwrap();
+        fs::write(legacy.join("attachments/0123456789abcdef.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let preview = store.inspect_import(&legacy).unwrap();
+        assert!(preview.has_attachments);
+
+        let dest = PathBuf::from(store.import_from(&legacy, false).unwrap());
+        assert_eq!(
+            fs::read(dest.join("attachments/0123456789abcdef.png")).unwrap(),
+            b"\x89PNG\r\n\x1a\n"
+        );
     }
 }

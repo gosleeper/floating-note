@@ -6,9 +6,11 @@ import {
   isMac,
   loadState,
   paintText,
+  parseNoteTokens,
   shortcutLabel,
   type AgentStatus,
   type Appearance,
+  type SavedAttachment,
   type UpdateConfig,
   type UpdateInfo,
   type UpdateProgress,
@@ -79,6 +81,12 @@ export async function startNote(root: HTMLElement) {
   let runningTimer: number | undefined;
   let hudInitialized = false;
   const prevStates = new Map<string, AgentStatus["state"]>();
+  const expandedImages = new Set<string>();
+  const imageCache = new Map<string, string>();
+  const imageDims = new Map<string, { w: number; h: number }>();
+  const loadingImages = new Set<string>();
+  const imageErrors = new Map<string, string>();
+  let pastingPromise: Promise<void> | undefined;
   root.innerHTML = `
     <div id="surface">
       <div id="hud" aria-label="Agent 状态栏" hidden></div>
@@ -866,10 +874,247 @@ export async function startNote(root: HTMLElement) {
     scheduleFit();
   }
 
+  function formatNoteTime() {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
+
+  function sanitizeImageAlt(name: string) {
+    const cleaned = name.replace(/[\r\n\[\]()]+/g, " ").trim();
+    return cleaned || "图片";
+  }
+
+  function appendMarkdownImageToSaved(relPath: string, alt: string) {
+    const snippet = `![${sanitizeImageAlt(alt)}](${relPath})`;
+    if (!saved.trim()) return snippet;
+    return saved.endsWith("\n") ? `${saved}${snippet}` : `${saved}\n${snippet}`;
+  }
+
+  function ensureImageLoaded(relPath: string) {
+    if (imageCache.has(relPath) || loadingImages.has(relPath)) return;
+    loadingImages.add(relPath);
+    imageErrors.delete(relPath);
+    void invoke<string>("read_note_image", { relPath })
+      .then(dataUrl => {
+        imageCache.set(relPath, dataUrl);
+      })
+      .catch(error => {
+        imageErrors.set(relPath, String(error));
+      })
+      .finally(() => {
+        loadingImages.delete(relPath);
+        if (!editing) {
+          renderNoteDisplay();
+          scheduleFit();
+        }
+      });
+  }
+
+  function toggleInlineImage(key: string, relPath: string) {
+    if (expandedImages.has(key)) {
+      expandedImages.delete(key);
+    } else {
+      expandedImages.add(key);
+      ensureImageLoaded(relPath);
+    }
+    renderNoteDisplay();
+    scheduleFit();
+  }
+
+  function openViewerForImage(relPath: string, title: string) {
+    void invoke("open_image_viewer", { relPath, title }).catch(report);
+  }
+
+  function renderNoteDisplay() {
+    const tokens = parseNoteTokens(saved);
+    const hasTrailingNewline = !saved || saved.endsWith("\n");
+    const frag = document.createDocumentFragment();
+    const validKeys = new Set<string>();
+
+    tokens.forEach((token, idx) => {
+      const isLast = idx === tokens.length - 1;
+      if (token.type === "text") {
+        const span = document.createElement("span");
+        span.className = "note-seg";
+        span.dataset.start = String(token.start);
+        span.textContent = isLast && hasTrailingNewline ? `${token.text}\u200b` : token.text;
+        frag.append(span);
+        return;
+      }
+
+      const key = `${token.start}:${token.relPath}`;
+      validKeys.add(key);
+      const isExpanded = expandedImages.has(key);
+
+      const wrap = document.createElement("span");
+      wrap.className = `note-img-inline${isExpanded ? " is-expanded" : ""}`;
+      wrap.dataset.start = String(token.start);
+      wrap.dataset.end = String(token.end);
+
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "note-img-chip";
+      chip.title = isExpanded ? "点击收起图片" : "点击查看粘贴的图片（默认不主动展示）";
+      chip.setAttribute("aria-expanded", String(isExpanded));
+      chip.textContent = `🖼 ${token.alt} ${isExpanded ? "▴" : "▾"}`;
+      chip.onclick = event => {
+        if (dragMoved) return;
+        event.stopPropagation();
+        toggleInlineImage(key, token.relPath);
+      };
+      wrap.append(chip);
+
+      if (isExpanded) {
+        const preview = document.createElement("span");
+        preview.className = "note-img-preview";
+
+        const bar = document.createElement("span");
+        bar.className = "note-img-bar";
+        const label = document.createElement("span");
+        label.className = "note-img-bar-label";
+        label.textContent = token.alt;
+        const barBtns = document.createElement("span");
+        barBtns.className = "note-img-bar-actions";
+
+        const fullBtn = document.createElement("button");
+        fullBtn.type = "button";
+        fullBtn.className = "note-img-action";
+        fullBtn.textContent = "查看大图";
+        fullBtn.onclick = event => {
+          event.stopPropagation();
+          openViewerForImage(token.relPath, token.alt);
+        };
+
+        const extBtn = document.createElement("button");
+        extBtn.type = "button";
+        extBtn.className = "note-img-action";
+        extBtn.textContent = "系统打开";
+        extBtn.onclick = event => {
+          event.stopPropagation();
+          void invoke("open_note_image_external", { relPath: token.relPath }).catch(report);
+        };
+
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "note-img-action";
+        closeBtn.textContent = "收起";
+        closeBtn.onclick = event => {
+          event.stopPropagation();
+          expandedImages.delete(key);
+          renderNoteDisplay();
+          scheduleFit();
+        };
+
+        barBtns.append(fullBtn, extBtn, closeBtn);
+        bar.append(label, barBtns);
+        preview.append(bar);
+
+        const cached = imageCache.get(token.relPath);
+        const err = imageErrors.get(token.relPath);
+        if (cached) {
+          const img = document.createElement("img");
+          img.className = "note-img-thumb";
+          img.alt = token.alt;
+          img.src = cached;
+          img.title = "点击查看大图";
+          img.onload = () => {
+            if (img.naturalWidth && img.naturalHeight) {
+              const prev = imageDims.get(token.relPath);
+              if (!prev || prev.w !== img.naturalWidth || prev.h !== img.naturalHeight) {
+                imageDims.set(token.relPath, { w: img.naturalWidth, h: img.naturalHeight });
+                scheduleFit();
+              }
+            }
+          };
+          img.onclick = event => {
+            if (dragMoved) return;
+            event.stopPropagation();
+            openViewerForImage(token.relPath, token.alt);
+          };
+          preview.append(img);
+        } else {
+          const statusEl = document.createElement("span");
+          statusEl.className = "note-img-status";
+          statusEl.textContent = err ? `加载失败：${err}` : "正在加载图片…";
+          preview.append(statusEl);
+        }
+        wrap.append(preview);
+      }
+
+      frag.append(wrap);
+      if (isLast && hasTrailingNewline) {
+        const tail = document.createElement("span");
+        tail.className = "note-seg";
+        tail.dataset.start = String(token.end);
+        tail.textContent = "\u200b";
+        frag.append(tail);
+      }
+    });
+
+    for (const key of Array.from(expandedImages)) {
+      if (!validKeys.has(key)) expandedImages.delete(key);
+    }
+    display.replaceChildren(frag);
+  }
+
+  function renderMeasureForView() {
+    const tokens = parseNoteTokens(saved);
+    const hasTrailingNewline = !saved || saved.endsWith("\n");
+    const frag = document.createDocumentFragment();
+    const boxWidth = Math.max(120, viewport.width - 36);
+
+    tokens.forEach((token, idx) => {
+      const isLast = idx === tokens.length - 1;
+      if (token.type === "text") {
+        const span = document.createElement("span");
+        span.textContent = isLast && hasTrailingNewline ? `${token.text}\u200b` : token.text;
+        frag.append(span);
+        return;
+      }
+
+      const key = `${token.start}:${token.relPath}`;
+      const isExpanded = expandedImages.has(key);
+      const wrap = document.createElement("span");
+      wrap.className = `note-img-inline${isExpanded ? " is-expanded" : ""}`;
+      const chip = document.createElement("span");
+      chip.className = "note-img-chip";
+      chip.textContent = `🖼 ${token.alt} ${isExpanded ? "▴" : "▾"}`;
+      wrap.append(chip);
+
+      if (isExpanded) {
+        const dims = imageDims.get(token.relPath);
+        let bodyHeight = 64;
+        if (dims && dims.w > 0 && dims.h > 0) {
+          const scaled = Math.round((dims.h * Math.min(dims.w, boxWidth)) / dims.w);
+          bodyHeight = Math.max(48, Math.min(220, scaled));
+        }
+        const placeholder = document.createElement("span");
+        placeholder.className = "note-img-preview-placeholder";
+        placeholder.style.height = `${bodyHeight + 36}px`;
+        wrap.append(placeholder);
+      }
+
+      frag.append(wrap);
+      if (isLast && hasTrailingNewline) {
+        const tail = document.createElement("span");
+        tail.textContent = "\u200b";
+        frag.append(tail);
+      }
+    });
+
+    measure.replaceChildren(frag);
+  }
+
   function layout() {
     surface.style.width = `${viewport.width}px`;
     measure.classList.toggle("measure-edit", editing);
-    measure.textContent = withFinalLine(editing ? editor.value : saved);
+    if (editing) {
+      measure.textContent = withFinalLine(editor.value);
+    } else {
+      renderMeasureForView();
+    }
     const maxHudPx = Math.max(88, Math.floor((screen.availHeight || 800) * 0.28));
     hud.style.maxHeight = `${maxHudPx}px`;
     const hudHeight = hud.hidden ? 0 : Math.min(hud.scrollHeight, maxHudPx) + 6;
@@ -943,6 +1188,10 @@ export async function startNote(root: HTMLElement) {
     widgetSlot.style.setProperty("--widget-btn-bg", isLightText ? "rgba(15, 23, 42, 0.42)" : "rgba(255, 255, 255, 0.56)");
     widgetSlot.style.setProperty("--widget-btn-border", isLightText ? "rgba(255, 255, 255, 0.22)" : "rgba(15, 23, 42, 0.2)");
     widgetSlot.classList.toggle("no-outline", !config.outline);
+
+    display.style.setProperty("--img-chip-bg", isLightText ? "rgba(15, 23, 42, 0.56)" : "rgba(255, 255, 255, 0.78)");
+    display.style.setProperty("--img-chip-fg", isLightText ? "#e0f2fe" : "#0369a1");
+    display.style.setProperty("--img-chip-border", isLightText ? "rgba(125, 211, 252, 0.42)" : "rgba(3, 105, 161, 0.35)");
   }
   function keepCaretVisible(index: number) {
     const range = document.createRange();
@@ -987,6 +1236,7 @@ export async function startNote(root: HTMLElement) {
     if (!editing) return;
     saving = (async () => {
       await opening;
+      if (pastingPromise) await pastingPromise;
       if (!editing) return;
       // Blurring commits an active IME composition before the value is read.
       await new Promise<void>(resolve => setTimeout(resolve, 0));
@@ -1003,7 +1253,9 @@ export async function startNote(root: HTMLElement) {
       saveFailed = false;
       const scroll = editor.scrollTop;
       editing = composing = false;
-      display.textContent = withFinalLine(saved);
+      // Collapse inline previews whenever leaving edit mode so images never display proactively.
+      expandedImages.clear();
+      renderNoteDisplay();
       display.hidden = false;
       editor.hidden = true;
       void fit().catch(reportFit);
@@ -1023,6 +1275,84 @@ export async function startNote(root: HTMLElement) {
     }
   }
   const finishFromUI = () => void finish().catch(() => {});
+  async function preparePastedImageBytes(file: File): Promise<Uint8Array> {
+    const raw = new Uint8Array(await file.arrayBuffer());
+    if (file.type === "image/gif") return raw;
+
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("无法解析剪贴板图片"));
+        el.src = url;
+      });
+      const maxEdge = 1920;
+      const tooBigDims = img.naturalWidth > maxEdge || img.naturalHeight > maxEdge;
+      const tooLargeBytes = raw.byteLength > 1_500_000;
+      if (!tooBigDims && !tooLargeBytes) {
+        return raw;
+      }
+      const scale = tooBigDims ? maxEdge / Math.max(img.naturalWidth, img.naturalHeight) : 1;
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return raw;
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const encoded = await new Promise<Blob | null>(resolve =>
+        canvas.toBlob(resolve, "image/png"),
+      );
+      if (!encoded) return raw;
+      const encodedBytes = new Uint8Array(await encoded.arrayBuffer());
+      return encodedBytes.byteLength < raw.byteLength || tooBigDims ? encodedBytes : raw;
+    } catch {
+      return raw;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  editor.addEventListener("paste", event => {
+    const items = Array.from(event.clipboardData?.items ?? []);
+    const imageItem = items.find(item => item.kind === "file" && item.type.startsWith("image/"));
+    if (!imageItem) return;
+    const file = imageItem.getAsFile();
+    if (!file) return;
+
+    event.preventDefault();
+    const selStart = editor.selectionStart ?? editor.value.length;
+    const selEnd = editor.selectionEnd ?? selStart;
+    const task = (async () => {
+      try {
+        const bytes = await preparePastedImageBytes(file);
+        const attachment = await invoke<SavedAttachment>("save_pasted_image", {
+          bytes: Array.from(bytes),
+        });
+        const label = `图片 ${formatNoteTime()}`;
+        const tag = `![${label}](${attachment.relPath})`;
+        const cur = editor.value;
+        const head = cur.slice(0, selStart);
+        const tail = cur.slice(selEnd);
+        const needLeadingNl = head.length > 0 && !head.endsWith("\n");
+        const needTrailingNl = tail.length > 0 && !tail.startsWith("\n");
+        const inserted = `${needLeadingNl ? "\n" : ""}${tag}${needTrailingNl ? "\n" : ""}`;
+        editor.value = `${head}${inserted}${tail}`;
+        const nextCaret = head.length + inserted.length;
+        if (document.activeElement === editor) {
+          editor.setSelectionRange(nextCaret, nextCaret);
+        }
+        message("action", "");
+        scheduleFit();
+      } catch (error) {
+        report(`粘贴图片失败：${String(error)}`);
+      }
+    })();
+    pastingPromise = task.finally(() => {
+      if (pastingPromise === task) pastingPromise = undefined;
+    });
+  });
+
   editor.addEventListener("compositionstart", () => { composing = true; });
   editor.addEventListener("compositionend", () => { composing = false; });
   editor.addEventListener("input", scheduleFit);
@@ -1041,8 +1371,9 @@ export async function startNote(root: HTMLElement) {
     dragMoved = false;
     const target = event.target;
     const inWidget = target instanceof Node && widgetSlot.contains(target);
+    const inNoteInteractive = target instanceof Element && Boolean(target.closest(".note-img-chip, .note-img-bar, .note-img-thumb, .note-img-preview button"));
     const isInteractiveButton = target instanceof Element && (hud.contains(target) || inWidget) && Boolean(target.closest("button"));
-    if (target instanceof Node && (notices.contains(target) || isInteractiveButton)) {
+    if (target instanceof Node && (notices.contains(target) || isInteractiveButton || inNoteInteractive)) {
       if (editing) event.preventDefault();
       return;
     }
@@ -1063,16 +1394,37 @@ export async function startNote(root: HTMLElement) {
   });
   window.addEventListener("pointerup", () => { press = undefined; });
   window.addEventListener("pointercancel", () => { press = undefined; });
+  function caretOffsetFromPoint(x: number, y: number) {
+    const caret = document.caretPositionFromPoint?.(x, y);
+    const range = document.caretRangeFromPoint?.(x, y);
+    const node = caret?.offsetNode ?? range?.startContainer ?? null;
+    const localOffset = caret ? caret.offset : range ? range.startOffset : 0;
+    const seg = node?.parentElement?.closest<HTMLElement>(".note-seg");
+    if (seg?.dataset.start) {
+      const base = Number(seg.dataset.start);
+      if (Number.isFinite(base)) {
+        return Math.min(base + localOffset, saved.length);
+      }
+    }
+    return saved.length;
+  }
+
   surface.addEventListener("dblclick", event => {
-    if (event.button !== 0 || editing || (event.target instanceof Node && (notices.contains(event.target) || hud.contains(event.target) || widgetSlot.contains(event.target)))) return;
+    if (
+      event.button !== 0 ||
+      editing ||
+      (event.target instanceof Element &&
+        (notices.contains(event.target) ||
+          hud.contains(event.target) ||
+          widgetSlot.contains(event.target) ||
+          Boolean(event.target.closest(".note-img-inline"))))
+    ) {
+      return;
+    }
     const rect = display.getBoundingClientRect();
     const x = Math.max(rect.left + 1, Math.min(event.clientX, rect.right - 1));
     const y = Math.max(rect.top + 1, Math.min(event.clientY, rect.bottom - 1));
-    const caret = document.caretPositionFromPoint?.(x, y);
-    const range = document.caretRangeFromPoint?.(x, y);
-    const offset = caret?.offsetNode === display.firstChild ? caret.offset
-      : range?.startContainer === display.firstChild ? range.startOffset : saved.length;
-    showEditor(Math.min(offset, saved.length));
+    showEditor(caretOffsetFromPoint(x, y));
   });
   display.addEventListener("keydown", event => {
     if (event.key === "Enter") { event.preventDefault(); showEditor(); }
@@ -1087,6 +1439,22 @@ export async function startNote(root: HTMLElement) {
   });
   const menu = await Menu.new({ items: [
     { id: "edit", text: "编辑内容", action: () => showEditor() },
+    {
+      id: "insert-image",
+      text: "插入图片…",
+      action: () => {
+        void (async () => {
+          const picked = await invoke<SavedAttachment | null>("pick_and_save_image");
+          if (!picked) return;
+          const nextText = appendMarkdownImageToSaved(picked.relPath, `图片 ${formatNoteTime()}`);
+          const warningText = await invoke<string | null>("save_note", { text: nextText });
+          saved = nextText;
+          message("history", warningText ? `正文已保存。记录变更失败。${warningText}` : "");
+          renderNoteDisplay();
+          scheduleFit();
+        })().catch(report);
+      },
+    },
     hide,
     { item: "Separator" },
     { id: "style", text: "文字样式…", action: panel("style") },
@@ -1150,7 +1518,7 @@ export async function startNote(root: HTMLElement) {
   });
   await win.onMoved(monitorChanged);
   await win.onScaleChanged(monitorChanged);
-  display.textContent = withFinalLine(saved);
+  renderNoteDisplay();
   applyAppearance();
   renderHud(statuses);
   renderWidgetSlot();

@@ -154,6 +154,69 @@ export interface NoteState {
   updateInfo: UpdateInfo | null;
 }
 
+export interface SavedAttachment {
+  relPath: string;
+  fileName: string;
+  mime: string;
+  size: number;
+}
+
+export interface AttachmentStats {
+  totalFiles: number;
+  totalBytes: number;
+  referencedFiles: number;
+  unreferencedFiles: number;
+  unreferencedBytes: number;
+}
+
+export interface CleanupResult {
+  removedFiles: number;
+  freedBytes: number;
+  stats: AttachmentStats;
+}
+
+export type NoteToken =
+  | { type: "text"; text: string; start: number; end: number }
+  | { type: "image"; alt: string; relPath: string; start: number; end: number };
+
+const NOTE_IMAGE_PATTERN = /!\[([^\]]*)\]\((attachments\/[a-f0-9]{8,64}\.(?:png|jpg|jpeg|webp|gif))\)/gi;
+
+export function parseNoteTokens(text: string): NoteToken[] {
+  const tokens: NoteToken[] = [];
+  NOTE_IMAGE_PATTERN.lastIndex = 0;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = NOTE_IMAGE_PATTERN.exec(text)) !== null) {
+    if (match.index > cursor) {
+      tokens.push({
+        type: "text",
+        text: text.slice(cursor, match.index),
+        start: cursor,
+        end: match.index,
+      });
+    }
+    const start = match.index;
+    const end = start + match[0].length;
+    tokens.push({
+      type: "image",
+      alt: match[1].trim() || "图片",
+      relPath: match[2],
+      start,
+      end,
+    });
+    cursor = end;
+  }
+  if (cursor < text.length || !tokens.length) {
+    tokens.push({
+      type: "text",
+      text: text.slice(cursor),
+      start: cursor,
+      end: text.length,
+    });
+  }
+  return tokens;
+}
+
 export const loadState = () => invoke<NoteState>("load_state");
 export const isMac = /mac/i.test(navigator.platform);
 

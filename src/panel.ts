@@ -7,6 +7,8 @@ import {
   paintText,
   shortcutLabel,
   type Appearance,
+  type AttachmentStats,
+  type CleanupResult,
   type FieldMapping,
   type NoteState,
   type UpdateConfig,
@@ -22,6 +24,7 @@ interface ImportPreview {
   hasNotes: boolean;
   hasConfig: boolean;
   hasHistory: boolean;
+  hasAttachments: boolean;
   hasExistingData: boolean;
 }
 
@@ -149,6 +152,16 @@ export async function startPanel(root: HTMLElement) {
           <button type="button" class="primary" id="restart-import">立即重启</button>
         </section>
         <p class="hint" id="import-status" role="status"></p>
+      </section>
+      <section class="import-section" aria-labelledby="attachments-title">
+        <h2 id="attachments-title">粘贴图片附件</h2>
+        <p class="hint">在便签编辑框按 <code>Ctrl+V</code> 可粘贴截图；阅读态默认折叠为标签，点击才展示图片。正文中删除引用后可在此清理未被引用的旧图片。</p>
+        <p id="attachments-summary" class="hint">正在统计图片附件…</p>
+        <div class="vocab-btn-row">
+          <button type="button" id="refresh-attachments">刷新统计</button>
+          <button type="button" id="cleanup-attachments">清理未引用图片</button>
+        </div>
+        <p class="hint" id="attachments-status" role="status"></p>
       </section>
     </section>
     <section id="update" class="panel" aria-labelledby="update-title" hidden>
@@ -321,6 +334,7 @@ export async function startPanel(root: HTMLElement) {
     }
   };
   const reportActionFailure = setupImport(state);
+  const refreshAttachments = setupAttachmentsPanel();
   const { applyWidgets: applyVocabWidgets, applyVocab } = setupVocabPanel(state);
   const updatePanel = setupUpdatePanel(state);
   const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>("[data-tab]"));
@@ -332,6 +346,7 @@ export async function startPanel(root: HTMLElement) {
       element(button.dataset.tab!).hidden = !active;
     }
     if (selected === "history") initializingHistory ??= initHistory();
+    if (selected === "data") void refreshAttachments();
   }
   for (const button of tabs) button.onclick = () => select(button.dataset.tab!);
   let currentTab = new URLSearchParams(location.search).get("tab");
@@ -673,7 +688,12 @@ function setupImport(state: NoteState) {
       confirm.checked = false;
       status.textContent = "正在检查目录…";
       const inspected = await invoke<ImportPreview>("inspect_import", { source });
-      const files = [inspected.hasNotes && "便签正文", inspected.hasConfig && "设置", inspected.hasHistory && "变更记录"].filter(Boolean);
+      const files = [
+        inspected.hasNotes && "便签正文",
+        inspected.hasConfig && "设置",
+        inspected.hasHistory && "变更记录",
+        inspected.hasAttachments && "粘贴图片",
+      ].filter(Boolean);
       if (!files.length) {
         status.textContent = "此目录没有可导入的便签数据。";
         return;
@@ -731,6 +751,70 @@ function setupImport(state: NoteState) {
     }
   };
   return reportActionFailure;
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function setupAttachmentsPanel() {
+  const summaryEl = element("attachments-summary");
+  const refreshBtn = element<HTMLButtonElement>("refresh-attachments");
+  const cleanupBtn = element<HTMLButtonElement>("cleanup-attachments");
+  const statusEl = element("attachments-status");
+  let busy = false;
+
+  function renderStats(stats: AttachmentStats) {
+    summaryEl.textContent = stats.totalFiles === 0
+      ? "当前没有图片附件。"
+      : `共 ${stats.totalFiles} 张（${formatBytes(stats.totalBytes)}）· 正文已引用 ${stats.referencedFiles} 张 · 未引用 ${stats.unreferencedFiles} 张（${formatBytes(stats.unreferencedBytes)}）`;
+    cleanupBtn.disabled = busy || stats.unreferencedFiles === 0;
+    refreshBtn.disabled = busy;
+  }
+
+  async function refresh() {
+    if (busy) return;
+    busy = true;
+    refreshBtn.disabled = cleanupBtn.disabled = true;
+    try {
+      const stats = await invoke<AttachmentStats>("inspect_attachments");
+      renderStats(stats);
+    } catch (error) {
+      summaryEl.textContent = `统计失败：${String(error)}`;
+    } finally {
+      busy = false;
+      refreshBtn.disabled = false;
+    }
+  }
+
+  refreshBtn.onclick = () => {
+    statusEl.textContent = "";
+    void refresh();
+  };
+
+  cleanupBtn.onclick = async () => {
+    if (busy) return;
+    busy = true;
+    refreshBtn.disabled = cleanupBtn.disabled = true;
+    statusEl.textContent = "正在清理未引用图片（跳过 5 分钟内新粘贴文件）…";
+    try {
+      const res = await invoke<CleanupResult>("cleanup_unused_attachments");
+      renderStats(res.stats);
+      statusEl.textContent = res.removedFiles > 0
+        ? `已清理 ${res.removedFiles} 张图片，释放 ${formatBytes(res.freedBytes)}。`
+        : "没有可清理的旧图片（5 分钟内新建图片默认保留防误删）。";
+    } catch (error) {
+      statusEl.textContent = `清理失败：${String(error)}`;
+    } finally {
+      busy = false;
+      refreshBtn.disabled = false;
+    }
+  };
+
+  void refresh();
+  return refresh;
 }
 
 function formatInstallKind(kind: string) {

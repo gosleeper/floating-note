@@ -145,6 +145,108 @@ body.floating { overflow: hidden; background: transparent; }
   user-select: text;
 }
 #measure { position: absolute; visibility: hidden; pointer-events: none; left: 10px; top: 10px; width: calc(100% - 20px); }
+.note-img-inline {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  vertical-align: middle;
+  max-width: 100%;
+  margin: 1px 2px;
+}
+.note-img-inline.is-expanded {
+  display: flex;
+  width: 100%;
+  margin: 4px 0;
+}
+.note-img-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--img-chip-border, rgba(125, 211, 252, 0.42));
+  background: var(--img-chip-bg, rgba(15, 23, 42, 0.56));
+  color: var(--img-chip-fg, #e0f2fe);
+  font-size: 0.78em;
+  line-height: 1.3;
+  cursor: pointer;
+  paint-order: normal;
+  -webkit-text-stroke: 0 !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.note-img-chip:hover { filter: brightness(1.12); }
+.note-img-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.38);
+  background: rgba(15, 23, 42, 0.84);
+  color: #f1f5f9;
+  -webkit-text-stroke: 0 !important;
+}
+.note-img-preview-placeholder {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+}
+.note-img-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.2;
+}
+.note-img-bar-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.88;
+}
+.note-img-bar-actions {
+  display: flex;
+  gap: 4px;
+  flex: none;
+}
+.note-img-action {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+.note-img-action:hover { background: rgba(255, 255, 255, 0.2); }
+.note-img-thumb {
+  display: block;
+  max-width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+  border-radius: 4px;
+  align-self: flex-start;
+  cursor: zoom-in;
+  background: rgba(2, 6, 23, 0.35);
+}
+.note-img-status {
+  display: block;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #cbd5e1;
+  padding: 8px 4px;
+}
 #widget-slot {
   display: flex;
   flex-direction: column;
@@ -510,6 +612,64 @@ body.floating { overflow: hidden; background: transparent; }
 .update-actions { margin-top: 14px; }
 #update-panel-status { margin: 12px 0 0; }
 #update-panel-status:empty { display: none; }
+#attachments-summary { margin: 6px 0 10px; }
+#attachments-status { margin: 10px 0 0; }
+#attachments-status:empty { display: none; }
+body.viewer { background: #0f172a; color: #f1f5f9; }
+body.viewer #app { height: 100vh; display: flex; flex-direction: column; }
+.viewer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  background: #1e293b;
+  border-bottom: 1px solid #334155;
+  flex: none;
+}
+.viewer-title {
+  font-size: 13.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.viewer-actions { display: flex; gap: 8px; flex: none; }
+.viewer-actions button {
+  padding: 5px 11px;
+  font-size: 12.5px;
+  background: #334155;
+  color: #f8fafc;
+  border: 1px solid #475569;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.viewer-actions button:hover { background: #475569; }
+.viewer-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.viewer-stage.is-actual {
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+.viewer-stage img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 4px;
+  cursor: zoom-in;
+}
+.viewer-stage.is-actual img {
+  max-width: none;
+  max-height: none;
+  cursor: zoom-out;
+}
+.viewer-status { color: #cbd5e1; font-size: 13.5px; margin: 0; }
 @media (max-width: 420px) {
   .panel-head { padding-inline: 12px; }
   .panel-head nav button { padding-inline: 8px; }
