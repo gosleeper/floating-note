@@ -16,7 +16,9 @@ FloatNote 是一个常驻桌面的透明悬浮记事本。像桌面歌词一样�
 
 - 随手记下 agent 分工、进度和待接手的工作
 - **Agent 状态 HUD**：监听本地 `status.d/` 状态投递箱，顶部紧凑显示多会话 `running / waiting / done / error` 实时状态与耗时，提供 `floatnote-ctl` CLI 与 Hook/扩展模板
-- **底部扩展卡片区（离线 Anki 背单词）**：无需安装 Anki 客户端，支持离线导入 `.apkg` / `.tsv` / `.csv` 词库与音频，透明卡片两态翻面复习（SM-2 调度），支持与 Agent 运行状态联动弹出
+- **底部扩展卡片区（离线 Anki 背单词）**：支持离线 Anki 词库与题库多卡组 `⇄` 切换，默认隐藏、仅在设置中按需打开（重启自动恢复隐藏）；无需安装 Anki 客户端，支持导入 `.apkg` / `.tsv` / `.csv` 与音频，透明卡片两态翻面复习（SM-2 调度），支持与 Agent 运行状态联动弹出
+- **图片粘贴**：编辑态 `Ctrl+V` 粘贴截图保存至本地 `attachments/`（不污染纯文本与 Git 历史），阅读态默认折叠为紧凑标签，点击才展开预览或大图查看
+- **主动检查与在线更新**：后台自动检测 GitHub 新版本（内置免 API 限流降级通道）并支持一键 SHA-256 校验在线更新
 - 无边框置顶，文字颜色、描边、字号、透明度和宽度都可调整
 - 便签内可以拖动（支持拖出屏幕边缘半隐藏，保留抓手）和双击编辑，位置和外观会记住
 - 全局快捷键随时收起或叫回便签，可在设置中改键
@@ -31,7 +33,7 @@ FloatNote 是一个常驻桌面的透明悬浮记事本。像桌面歌词一样�
 | 电脑 | 下载文件 | 打开方式 |
 | --- | --- | --- |
 | Windows x64 | `*-setup.exe` | 双击安装，缺少 WebView2 时安装程序会联网安装它 |
-| Windows x64 便携版 | `*-portable.exe` | 系统有 WebView2 时，双击即可运行 |
+| Windows x64 便携版（推荐免安装即用） | `*-portable.exe` | 系统有 WebView2 时双击即可运行（无需安装，数据保存在应用数据目录不弄乱桌面），支持在设置或提醒条中一键在线原地更新并自动重启（兼容任意盘符） |
 | Apple 芯片 Mac（M 系列） | `*-aarch64.dmg` | 打开 DMG，把 FloatNote 拖到「应用程序」 |
 | Intel 芯片 Mac | `*-x64.dmg` | 打开 DMG，把 FloatNote 拖到「应用程序」 |
 
@@ -97,5 +99,7 @@ src-tauri/src/status.rs  # status.d/ 状态读取与校验
 src-tauri/src/anki.rs    # 离线 Anki .apkg / .tsv / .csv 解析与清洗
 src-tauri/src/vocab.rs   # 词库存储与 SM-2 复习调度
 src-tauri/src/storage.rs # 纯文本、配置、导入和 Git 历史
+src-tauri/src/attachments.rs # 图片附件存储与清理
+src-tauri/src/updater.rs # GitHub 更新检查与在线替换
 .github/workflows/       # Windows、Apple Silicon 和 Intel Mac 构建与发版
 ```
