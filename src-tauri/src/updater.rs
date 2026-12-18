@@ -597,6 +597,126 @@ where
     Ok(final_path)
 }
 
+pub fn windows_update_script() -> &'static str {
+    r#"param(
+  [int]$OldPid,
+  [string]$DownloadedPath,
+  [string]$TargetPath,
+  [string]$Mode
+)
+$ErrorActionPreference = 'Stop'
+$logPath = Join-Path $PSScriptRoot 'apply-update.log'
+
+function Write-UpdateLog {
+  param([string]$Message)
+  try {
+    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')
+    Add-Content -LiteralPath $logPath -Value "[$ts] $Message" -Encoding UTF8 -ErrorAction SilentlyContinue
+  } catch {}
+}
+
+try {
+  Write-UpdateLog "Start update: OldPid=$OldPid Mode=$Mode DownloadedPath=$DownloadedPath TargetPath=$TargetPath"
+  for ($i = 0; $i -lt 120; $i++) {
+    if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  Start-Sleep -Milliseconds 300
+
+  if ($Mode -eq 'windows-portable') {
+    $staged = "$TargetPath.new"
+    $backup = "$TargetPath.old"
+    $lastError = $null
+
+    if (Test-Path -LiteralPath $staged) {
+      Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $backup) {
+      Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+    }
+
+    $copied = $false
+    for ($i = 0; $i -lt 10; $i++) {
+      try {
+        Copy-Item -LiteralPath $DownloadedPath -Destination $staged -Force
+        $copied = $true
+        Write-UpdateLog "Staged update to $staged on attempt $($i + 1)"
+        break
+      } catch {
+        $lastError = $_.Exception.Message
+        Write-UpdateLog "Stage copy attempt $($i + 1) failed: $lastError"
+        if (Test-Path -LiteralPath $staged) {
+          Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 250
+      }
+    }
+
+    if (-not $copied) {
+      Write-UpdateLog "Failed to stage update from $DownloadedPath to $staged ($lastError)"
+      if (Test-Path -LiteralPath $staged) {
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+      }
+      if (Test-Path -LiteralPath $TargetPath) {
+        Write-UpdateLog "Restarting existing app after staging failure: $TargetPath"
+        Start-Process -FilePath $TargetPath -WorkingDirectory (Split-Path -Parent $TargetPath) -ErrorAction SilentlyContinue
+      }
+      throw "Failed to stage update to ${staged}: $lastError"
+    }
+
+    $replaced = $false
+    for ($i = 0; $i -lt 20; $i++) {
+      try {
+        if (Test-Path -LiteralPath $TargetPath) {
+          Move-Item -LiteralPath $TargetPath -Destination $backup -Force
+        }
+        Move-Item -LiteralPath $staged -Destination $TargetPath -Force
+        $replaced = $true
+        Write-UpdateLog "Replaced $TargetPath on attempt $($i + 1)"
+        break
+      } catch {
+        $lastError = $_.Exception.Message
+        Write-UpdateLog "Replace attempt $($i + 1) failed: $lastError"
+        if (-not (Test-Path -LiteralPath $TargetPath) -and (Test-Path -LiteralPath $backup)) {
+          Move-Item -LiteralPath $backup -Destination $TargetPath -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 250
+      }
+    }
+
+    if (-not $replaced) {
+      Write-UpdateLog "Failed to replace $TargetPath after retries; rolling back ($lastError)"
+      if (-not (Test-Path -LiteralPath $TargetPath) -and (Test-Path -LiteralPath $backup)) {
+        Move-Item -LiteralPath $backup -Destination $TargetPath -Force -ErrorAction SilentlyContinue
+      }
+      if (Test-Path -LiteralPath $staged) {
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+      }
+      if (Test-Path -LiteralPath $TargetPath) {
+        Write-UpdateLog "Restarting rolled-back app: $TargetPath"
+        Start-Process -FilePath $TargetPath -WorkingDirectory (Split-Path -Parent $TargetPath) -ErrorAction SilentlyContinue
+      }
+      throw "Failed to replace ${TargetPath}: $lastError"
+    }
+
+    Write-UpdateLog "Launching updated app: $TargetPath"
+    Start-Process -FilePath $TargetPath -WorkingDirectory (Split-Path -Parent $TargetPath)
+    Start-Sleep -Milliseconds 800
+    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $DownloadedPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+    Write-UpdateLog "Update completed and cleanup finished"
+  } else {
+    Write-UpdateLog "Launching installer: $DownloadedPath"
+    Start-Process -FilePath $DownloadedPath
+  }
+} catch {
+  Write-UpdateLog "Update failed: $($_.Exception.Message)"
+  throw
+}
+"#
+}
+
 #[cfg(windows)]
 pub fn spawn_windows_update(downloaded: &Path, install_kind: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -609,52 +729,8 @@ pub fn spawn_windows_update(downloaded: &Path, install_kind: &str) -> Result<(),
     fs::create_dir_all(&update_dir).map_err(|e| format!("无法创建更新脚本目录：{e}"))?;
     let script_path = update_dir.join("apply-update.ps1");
 
-    let script = r#"param(
-  [int]$OldPid,
-  [string]$DownloadedPath,
-  [string]$TargetPath,
-  [string]$Mode
-)
-$ErrorActionPreference = 'Stop'
-for ($i = 0; $i -lt 120; $i++) {
-  if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 250
-}
-Start-Sleep -Milliseconds 300
-if ($Mode -eq 'windows-portable') {
-  $backup = "$TargetPath.old"
-  if (Test-Path -LiteralPath $backup) {
-    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-  }
-  $replaced = $false
-  for ($i = 0; $i -lt 20; $i++) {
-    try {
-      if (Test-Path -LiteralPath $TargetPath) {
-        Move-Item -LiteralPath $TargetPath -Destination $backup -Force
-      }
-      Move-Item -LiteralPath $DownloadedPath -Destination $TargetPath -Force
-      $replaced = $true
-      break
-    } catch {
-      if (-not (Test-Path -LiteralPath $TargetPath) -and (Test-Path -LiteralPath $backup)) {
-        Move-Item -LiteralPath $backup -Destination $TargetPath -Force -ErrorAction SilentlyContinue
-      }
-      Start-Sleep -Milliseconds 250
-    }
-  }
-  if (-not $replaced) {
-    throw "Failed to replace $TargetPath"
-  }
-  Start-Process -FilePath $TargetPath
-  Start-Sleep -Milliseconds 800
-  if (Test-Path -LiteralPath $backup) {
-    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-  }
-} else {
-  Start-Process -FilePath $DownloadedPath
-}
-"#;
-    fs::write(&script_path, script).map_err(|e| format!("写入更新脚本失败：{e}"))?;
+    fs::write(&script_path, windows_update_script())
+        .map_err(|e| format!("写入更新脚本失败：{e}"))?;
 
     Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
@@ -966,5 +1042,40 @@ mod tests {
         assert!(!is_valid_release_tag("v0.5.0\\extra"));
         assert!(!is_valid_release_tag(".."));
         assert!(!is_valid_release_tag("v0.5.0 beta"));
+    }
+
+    #[test]
+    fn windows_update_script_stages_on_same_volume_logs_and_recovers() {
+        let script = windows_update_script();
+
+        // Stages downloaded binary to same volume via Copy-Item instead of cross-volume Move-Item.
+        assert!(script.contains(r#"$staged = "$TargetPath.new""#));
+        assert!(script.contains(r#"$backup = "$TargetPath.old""#));
+        assert!(script.contains("Copy-Item -LiteralPath $DownloadedPath -Destination $staged -Force"));
+        assert!(script.contains("Move-Item -LiteralPath $staged -Destination $TargetPath -Force"));
+        assert!(
+            !script.contains("Move-Item -LiteralPath $DownloadedPath -Destination $TargetPath"),
+            "must not move directly from $DownloadedPath to $TargetPath across volumes"
+        );
+
+        // Logs progress/errors to apply-update.log next to the script.
+        assert!(script.contains("apply-update.log"));
+        assert!(script.contains("$PSScriptRoot"));
+        assert!(script.contains("-Encoding UTF8"));
+
+        // Restarts with target working directory and cleans up temporary files.
+        assert!(script.contains(
+            "Start-Process -FilePath $TargetPath -WorkingDirectory (Split-Path -Parent $TargetPath)"
+        ));
+        assert!(script.contains("Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue"));
+        assert!(
+            script.contains("Remove-Item -LiteralPath $DownloadedPath -Force -ErrorAction SilentlyContinue")
+        );
+        assert!(script.contains("Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue"));
+
+        // Rolls back and relaunches the previous app on failure.
+        assert!(script.contains("Move-Item -LiteralPath $backup -Destination $TargetPath -Force -ErrorAction SilentlyContinue"));
+        assert!(script.contains("Restarting rolled-back app"));
+        assert!(script.contains("Restarting existing app after staging failure"));
     }
 }
