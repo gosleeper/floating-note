@@ -155,6 +155,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -169,6 +172,27 @@ jobs:
           cp artifacts/FloatNote-macOS-Apple-Silicon/*.dmg release-assets/
           cp artifacts/FloatNote-macOS-Intel/*.dmg release-assets/
           ls -la release-assets
+      - name: Prepare release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f release-notes.md
+          NOTES_SOURCE="docs/releases/${GITHUB_REF_NAME}.md"
+          if [[ -f "${NOTES_SOURCE}" ]]; then
+            cp "${NOTES_SOURCE}" release-notes.md
+          else
+            PREV_TAG=$(git describe --tags --match 'v*' --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+            if [[ -n "${PREV_TAG}" ]]; then
+              CHANGELOG=$(git log "${PREV_TAG}..${GITHUB_REF_NAME}" --no-merges --pretty="- %s" || true)
+              if [[ -n "${CHANGELOG}" ]]; then
+                {
+                  echo "## 更新内容"
+                  echo ""
+                  echo "${CHANGELOG}"
+                } > release-notes.md
+              fi
+            fi
+          fi
       - name: Create or update GitHub Release
         shell: bash
         env:
@@ -177,9 +201,19 @@ jobs:
           set -euo pipefail
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+            if [[ -f release-notes.md ]]; then
+              gh release edit "${GITHUB_REF_NAME}" --notes-file release-notes.md --repo "${GITHUB_REPOSITORY}"
+            fi
           else
-            gh release create "${GITHUB_REF_NAME}" release-assets/* \
-              --repo "${GITHUB_REPOSITORY}" \
-              --title "FloatNote ${GITHUB_REF_NAME}" \
-              --generate-notes
+            if [[ -f release-notes.md ]]; then
+              gh release create "${GITHUB_REF_NAME}" release-assets/* \
+                --repo "${GITHUB_REPOSITORY}" \
+                --title "FloatNote ${GITHUB_REF_NAME}" \
+                --notes-file release-notes.md
+            else
+              gh release create "${GITHUB_REF_NAME}" release-assets/* \
+                --repo "${GITHUB_REPOSITORY}" \
+                --title "FloatNote ${GITHUB_REF_NAME}" \
+                --generate-notes
+            fi
           fi

@@ -273,6 +273,13 @@ export async function startNote(root: HTMLElement) {
       );
       top.append(text, btns);
       updateBanner.append(top);
+      const notes = updateInfo.releaseNotes.trim();
+      if (notes) {
+        const notesEl = document.createElement("div");
+        notesEl.className = "update-banner-notes";
+        notesEl.textContent = notes;
+        updateBanner.append(notesEl);
+      }
     }
 
     syncNoticesVisibility();

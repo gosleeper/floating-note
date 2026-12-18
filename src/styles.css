@@ -491,6 +491,30 @@ body.floating { overflow: hidden; background: transparent; }
   color: #fff;
 }
 .update-banner-btn.is-primary:hover { background: #0369a1; }
+.update-banner-notes {
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 84px;
+  overflow-y: auto;
+  border-top: 1px solid rgba(148, 163, 184, 0.25);
+  padding-top: 5px;
+  margin-top: 2px;
+  color: #e2e8f0;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.45) transparent;
+}
+.update-banner-notes::-webkit-scrollbar {
+  width: 5px;
+}
+.update-banner-notes::-webkit-scrollbar-track {
+  background: transparent;
+}
+.update-banner-notes::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.45);
+  border-radius: 999px;
+}
 .update-banner-track,
 .update-progress-track {
   width: 100%;

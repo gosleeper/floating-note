@@ -868,10 +868,12 @@ function setupUpdatePanel(state: NoteState) {
         ? new Date(updateInfo.checkedAt * 1000).toLocaleString()
         : "刚刚";
       const notes = updateInfo.releaseNotes.trim();
-      notesWrap.hidden = !notes;
-      if (notes) {
+      const showNotesWrap = Boolean(notes) || updateInfo.hasUpdate;
+      notesWrap.hidden = !showNotesWrap;
+      if (showNotesWrap) {
         releaseTitleEl.textContent = updateInfo.releaseName || `FloatNote ${updateInfo.tagName}`;
-        notesEl.textContent = notes;
+        notesEl.textContent =
+          notes || "该版本暂未附带更新说明，可点击「打开 GitHub Release」查看详情。";
       }
       installBtn.hidden = !updateInfo.hasUpdate;
       installBtn.disabled = checking || installing || !updateInfo.canOnlineUpdate;

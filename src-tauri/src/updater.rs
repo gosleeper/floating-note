@@ -276,6 +276,155 @@ pub fn parse_expanded_assets_html(html: &str) -> Vec<GitHubAsset> {
     assets
 }
 
+fn decode_basic_html_entities(input: &str) -> String {
+    input
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+pub fn parse_release_notes_html(html: &str) -> String {
+    let Some(marker_pos) = html.find(r#"data-test-selector="body-content""#) else {
+        return String::new();
+    };
+    let Some(open_end_rel) = html[marker_pos..].find('>') else {
+        return String::new();
+    };
+    let inner_start = marker_pos + open_end_rel + 1;
+
+    let bytes = html.as_bytes();
+    let mut i = inner_start;
+    let mut depth: usize = 1;
+    let mut inner_end: Option<usize> = None;
+
+    while i < bytes.len() {
+        let Some(lt_rel) = html[i..].find('<') else {
+            break;
+        };
+        let lt = i + lt_rel;
+        let rest = &html[lt..];
+        let Some(gt_rel) = rest.find('>') else {
+            break;
+        };
+        let tag_str = &rest[1..gt_rel];
+        let trimmed = tag_str.trim();
+        let lower = trimmed.to_ascii_lowercase();
+
+        if lower.starts_with("div")
+            && (lower.len() == 3 || lower.as_bytes()[3].is_ascii_whitespace())
+            && !lower.ends_with('/')
+        {
+            depth += 1;
+        } else if lower.starts_with("/div")
+            && (lower.len() == 4 || lower.as_bytes()[4].is_ascii_whitespace())
+        {
+            depth -= 1;
+            if depth == 0 {
+                inner_end = Some(lt);
+                break;
+            }
+        }
+        i = lt + gt_rel + 1;
+    }
+
+    let Some(inner_end) = inner_end else {
+        return String::new();
+    };
+    let inner = &html[inner_start..inner_end];
+
+    let mut raw = String::with_capacity(inner.len());
+    let mut pos = 0;
+    while pos < inner.len() {
+        if let Some(lt_rel) = inner[pos..].find('<') {
+            let text_chunk = &inner[pos..pos + lt_rel];
+            append_collapsed_html_text(&mut raw, text_chunk);
+            let lt = pos + lt_rel;
+            let Some(gt_rel) = inner[lt..].find('>') else {
+                break;
+            };
+            let tag_inner = inner[lt + 1..lt + gt_rel].trim();
+            let tag_name = tag_inner
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_closing = tag_inner.starts_with('/');
+            let closing_name = if is_closing {
+                tag_inner[1..]
+                    .trim_start()
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+            } else {
+                String::new()
+            };
+
+            if !is_closing && tag_name == "li" {
+                if !raw.is_empty() && !raw.ends_with('\n') {
+                    raw.push('\n');
+                }
+                if !raw.ends_with("• ") {
+                    raw.push_str("• ");
+                }
+            } else if (!is_closing && tag_name == "br")
+                || (is_closing
+                    && matches!(
+                        closing_name.as_str(),
+                        "li" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "tr"
+                    ))
+            {
+                raw.push('\n');
+            }
+            pos = lt + gt_rel + 1;
+        } else {
+            append_collapsed_html_text(&mut raw, &inner[pos..]);
+            break;
+        }
+    }
+
+    let decoded = decode_basic_html_entities(&raw);
+    let mut lines: Vec<String> = Vec::new();
+    let mut prev_blank = false;
+    for line in decoded.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !lines.is_empty() && !prev_blank {
+                lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            lines.push(trimmed.to_string());
+            prev_blank = false;
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn append_collapsed_html_text(out: &mut String, text: &str) {
+    let mut in_ws = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                if !out.is_empty() && !out.ends_with('\n') && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+}
+
 fn build_update_info(
     tag_name: String,
     release_name: String,
@@ -421,11 +570,24 @@ async fn check_for_update_via_web(client: &reqwest::Client) -> Result<UpdateInfo
 
     let release_name = format!("FloatNote {tag_name}");
     let release_url = format!("{RELEASES_PAGE_URL}/tag/{tag_name}");
+    let release_notes = match client
+        .get(&release_url)
+        .header("User-Agent", format!("FloatNote/{CURRENT_VERSION}"))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .text()
+            .await
+            .map(|html| parse_release_notes_html(&html))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
 
     Ok(build_update_info(
         tag_name,
         release_name,
-        String::new(),
+        release_notes,
         release_url,
         None,
         &assets,
@@ -1077,5 +1239,44 @@ mod tests {
         assert!(script.contains("Move-Item -LiteralPath $backup -Destination $TargetPath -Force -ErrorAction SilentlyContinue"));
         assert!(script.contains("Restarting rolled-back app"));
         assert!(script.contains("Restarting existing app after staging failure"));
+    }
+
+    #[test]
+    fn parses_release_notes_from_github_tag_html() {
+        let html = r#"
+        <html>
+          <body>
+            <div class="Box-body">
+              <div data-pjax="true" data-test-selector="body-content" data-view-component="true" class="markdown-body my-3">
+                <div class="markdown-heading">
+                  <h3 class="heading-element">更新内容 &amp; 修复</h3>
+                </div>
+                <ul>
+                  <li>
+                    <strong>跨盘符更新</strong>：支持 <code>C:</code> &lt;-&gt; <code>E:</code> 便携版替换
+                  </li>
+                  <li>
+                    查看 <a href="https://github.com/gosleeper/floating-note">FloatNote&#39;s Repo</a><br />支持免限流降级
+                  </li>
+                </ul>
+                <p>感谢使用&nbsp;&quot;FloatNote&quot;</p>
+              </div>
+              <div class="footer">ignored outside body-content</div>
+            </div>
+          </body>
+        </html>
+        "#;
+
+        let notes = parse_release_notes_html(html);
+        assert_eq!(
+            notes,
+            "更新内容 & 修复\n• 跨盘符更新：支持 C: <-> E: 便携版替换\n• 查看 FloatNote's Repo\n支持免限流降级\n感谢使用 \"FloatNote\""
+        );
+        assert!(!notes.contains("ignored outside body-content"));
+
+        assert_eq!(
+            parse_release_notes_html("<html><body><div>no release notes here</div></body></html>"),
+            ""
+        );
     }
 }
